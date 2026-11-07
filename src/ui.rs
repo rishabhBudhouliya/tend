@@ -1,0 +1,300 @@
+//! Layout and text, drawn straight into the buffer over the moving field.
+
+use std::time::{Duration, Instant, SystemTime};
+
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
+
+use crate::flow::{self, Rgb};
+use crate::watch::Row;
+
+const TEXT: Color = Color::Rgb(0xe4, 0xeb, 0xe6);
+const MUTED: Color = Color::Rgb(0x9a, 0xae, 0xa1);
+const DIM: Color = Color::Rgb(0x66, 0x7d, 0x70);
+const MINT: Color = Color::Rgb(0x74, 0xe0, 0xa6);
+const AMBER: Color = Color::Rgb(0xe6, 0xc2, 0x7a);
+const SELECTED: Rgb = flow::rgb(0x27, 0x45, 0x36);
+
+const GAP: u16 = 2;
+const PREVIEW_MAX: usize = 10;
+/// Width of the `you` / `reply` labels in the preview, with their indent.
+const LABEL: u16 = 9;
+
+pub struct View<'a> {
+    pub rows: &'a [Row],
+    pub selected: usize,
+    pub windows: usize,
+    pub loading: bool,
+    pub error: Option<&'a str>,
+    pub t: f32,
+}
+
+pub fn draw(frame: &mut Frame, field: &mut flow::Field, view: &View) {
+    let area = frame.area();
+    let buf = frame.buffer_mut();
+    field.paint(buf, area, view.t);
+    if area.width < 30 || area.height < 8 {
+        return;
+    }
+    let now = Instant::now();
+    let left = area.x + 2;
+    let width = area.width - 4;
+    let right = left + width;
+
+    header(buf, left, right, area.y + 1, view);
+
+    // Rows: pad, header, gap, column titles, table…, gap, preview title,
+    // [your prompt, gap], preview…, pad
+    let asked = view.rows.get(view.selected).and_then(|r| r.prompt.as_ref());
+    let body = (area.height as usize).saturating_sub(7 + if asked.is_some() { 2 } else { 0 });
+    let preview_n = match view.rows.get(view.selected) {
+        Some(r) => r.preview.len().min(PREVIEW_MAX).min(body.saturating_sub(view.rows.len()).max(body / 3)),
+        None => 0,
+    };
+    let table_n = body.saturating_sub(preview_n).min(view.rows.len()).max(1);
+    let table_top = area.y + 3;
+
+    let panel = Rect::new(left - 1, table_top, width + 2, table_n as u16 + 1);
+    shade(buf, panel, 0.42, flow::FLOOR);
+
+    if view.loading || view.error.is_some() || view.rows.is_empty() {
+        let (msg, color) = match (view.loading, view.error) {
+            (true, _) => ("reading tmux…", MUTED),
+            (_, Some(e)) => (e, AMBER),
+            _ => ("no panes", MUTED),
+        };
+        put(buf, left + 1, table_top + 1, msg, width - 1, Style::new().fg(color));
+        return;
+    }
+
+    let cols = Columns::fit(view.rows, width, now);
+    cols.titles(buf, left, table_top);
+    let offset = view.selected.saturating_sub(table_n - 1);
+    for (i, row) in view.rows.iter().enumerate().skip(offset).take(table_n) {
+        let y = table_top + 1 + (i - offset) as u16;
+        let selected = i == view.selected;
+        if selected {
+            shade(buf, Rect::new(left - 1, y, width + 2, 1), 0.85, SELECTED);
+            put(buf, left - 1, y, "▌", 1, Style::new().fg(MINT));
+        }
+        cols.row(buf, left, y, row, selected, now);
+    }
+
+    // A peek at the selected pane, right under the table: what you last asked
+    // and what it last said, so a question can be read without jumping there.
+    if let Some(row) = view.rows.get(view.selected).filter(|_| preview_n > 0) {
+        let top = table_top + 2 + table_n as u16;
+        let extra = if asked.is_some() { 2 } else { 0 };
+        shade(buf, Rect::new(left - 1, top, width + 2, preview_n as u16 + 1 + extra), 0.55, flow::FLOOR);
+        let mut x = put(buf, left, top, "▾ ", 2, Style::new().fg(MINT));
+        x = put(buf, x, top, &row.target, width, Style::new().fg(TEXT).add_modifier(Modifier::BOLD));
+        put(buf, x + GAP, top, &row.agent, right.saturating_sub(x + GAP), Style::new().fg(MUTED));
+
+        let label = Style::new().fg(MINT).add_modifier(Modifier::BOLD);
+        let body_x = left + LABEL;
+        let body_w = width - LABEL;
+        let mut y = top + 1;
+        if let Some(prompt) = asked {
+            put(buf, left + 2, y, "you", LABEL, label);
+            let when = prompt.at.and_then(|at| SystemTime::now().duration_since(at).ok()).map(|d| format!("{} ago", short(d)));
+            let when_w = when.as_deref().map_or(0, |w| self::width(w) + GAP);
+            let text = prompt.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            put(buf, body_x, y, &text, body_w.saturating_sub(when_w), Style::new().fg(TEXT));
+            if let Some(when) = when {
+                let w = self::width(&when);
+                put(buf, right - w, y, &when, w, Style::new().fg(DIM));
+            }
+            y += 2;
+        }
+        let lines = &row.preview[row.preview.len() - preview_n..];
+        for (i, line) in lines.iter().enumerate() {
+            if asked.is_some() {
+                if i == 0 {
+                    put(buf, left + 2, y, "reply", LABEL, label);
+                }
+                put(buf, body_x, y, line, body_w, Style::new().fg(MUTED));
+            } else {
+                put(buf, left, y, "│", 1, Style::new().fg(DIM));
+                put(buf, left + 2, y, line, width - 2, Style::new().fg(MUTED));
+            }
+            y += 1;
+        }
+    }
+}
+
+fn header(buf: &mut Buffer, left: u16, right: u16, y: u16, view: &View) {
+    let mut x = put(buf, left, y, "tend", 4, Style::new().fg(TEXT).add_modifier(Modifier::BOLD));
+    if !view.loading {
+        let agents = view.rows.iter().filter(|r| r.is_agent).count();
+        let stats = format!(
+            "{} panes · {} windows · {} agents",
+            view.rows.len(),
+            view.windows,
+            agents
+        );
+        x = put(buf, x + 3, y, &stats, right.saturating_sub(x + 3), Style::new().fg(MUTED));
+    }
+
+    let keys: [(&str, &str); 3] = [("j k", "move"), ("⏎", "jump"), ("q", "close")];
+    let hint_w: u16 = keys.iter().map(|(k, a)| width(k) + 1 + width(a)).sum::<u16>() + 3 * (keys.len() as u16 - 1);
+    if right >= x + 4 + hint_w {
+        let mut hx = right - hint_w;
+        for (i, (k, a)) in keys.iter().enumerate() {
+            if i > 0 {
+                hx += 3;
+            }
+            hx = put(buf, hx, y, k, 8, Style::new().fg(TEXT));
+            hx = put(buf, hx + 1, y, a, 8, Style::new().fg(DIM));
+        }
+    }
+}
+
+struct Columns {
+    target: u16,
+    agent: u16,
+    place: u16,
+    branch: u16,
+    state: u16,
+    last: u16,
+}
+
+impl Columns {
+    fn fit(rows: &[Row], total: u16, now: Instant) -> Columns {
+        let widest = |f: &dyn Fn(&Row) -> u16, title: &str, cap: u16| {
+            rows.iter().map(f).max().unwrap_or(0).max(width(title)).min(cap)
+        };
+        let mut c = Columns {
+            target: widest(&|r| width(&r.target), "TARGET", 16),
+            agent: widest(&|r| width(&r.agent), "AGENT", 14),
+            place: widest(&|r| width(&r.place), "WHERE", 32),
+            branch: widest(&|r| width(&r.branch), "BRANCH", 26),
+            state: widest(&|r| width(&state_text(r, now).1) + 2, "STATE", 14),
+            last: 0,
+        };
+        // Give up width from the softer columns until the last line has room.
+        let fixed = |c: &Columns| c.target + c.agent + c.place + c.branch + c.state + GAP * 5;
+        let min_last = 16;
+        while fixed(&c) + min_last > total {
+            if c.place > 14 && c.place >= c.branch {
+                c.place -= 1;
+            } else if c.branch > 10 {
+                c.branch -= 1;
+            } else if c.branch > 0 {
+                c.branch = 0;
+            } else {
+                break;
+            }
+        }
+        c.last = total.saturating_sub(fixed(&c));
+        c
+    }
+
+    fn titles(&self, buf: &mut Buffer, left: u16, y: u16) {
+        let style = Style::new().fg(DIM);
+        let mut x = left;
+        for (title, w) in self.cells(["TARGET", "AGENT", "WHERE", "BRANCH", "STATE", "LAST LINE"]) {
+            put(buf, x, y, title, w, style);
+            x += w + GAP;
+        }
+    }
+
+    fn row(&self, buf: &mut Buffer, left: u16, y: u16, row: &Row, selected: bool, now: Instant) {
+        let text = if selected { TEXT } else { Color::Rgb(0xcf, 0xd9, 0xd2) };
+        let mut x = left;
+        let mut next = |w: u16| {
+            let at = x;
+            if w > 0 {
+                x += w + GAP;
+            }
+            at
+        };
+
+        let at = next(self.target);
+        put(buf, at, y, &row.target, self.target, Style::new().fg(text));
+
+        let at = next(self.agent);
+        let agent = if row.is_agent {
+            Style::new().fg(TEXT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(MUTED)
+        };
+        put(buf, at, y, &row.agent, self.agent, agent);
+
+        let at = next(self.place);
+        put(buf, at, y, &row.place, self.place, Style::new().fg(text));
+
+        let at = next(self.branch);
+        if self.branch > 0 {
+            put(buf, at, y, &row.branch, self.branch, Style::new().fg(MUTED));
+        }
+
+        let at = next(self.state);
+        let (active, label) = state_text(row, now);
+        let dot = if active { MINT } else { AMBER };
+        put(buf, at, y, "●", 1, Style::new().fg(dot));
+        put(buf, at + 2, y, &label, self.state - 2, Style::new().fg(if active { MINT } else { text }));
+
+        let at = next(self.last);
+        put(buf, at, y, &row.last_line, self.last, Style::new().fg(MUTED));
+    }
+
+    fn cells<'a>(&self, titles: [&'a str; 6]) -> impl Iterator<Item = (&'a str, u16)> {
+        let widths = [self.target, self.agent, self.place, self.branch, self.state, self.last];
+        titles.into_iter().zip(widths).filter(|(_, w)| *w > 0)
+    }
+}
+
+fn state_text(row: &Row, now: Instant) -> (bool, String) {
+    match row.quiet_for(now) {
+        None => (true, "active".into()),
+        Some(d) => {
+            let approx = if row.estimated { "~" } else { "" };
+            (false, format!("quiet {approx}{}", short(d)))
+        }
+    }
+}
+
+fn short(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
+/// Darken or tint a region, keeping the field's texture underneath.
+fn shade(buf: &mut Buffer, area: Rect, k: f32, toward: Rgb) {
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            let fg = flow::mix(flow::from_color(cell.fg), toward, k);
+            let bg = flow::mix(flow::from_color(cell.bg), toward, k);
+            cell.set_fg(flow::color(fg));
+            cell.set_bg(flow::color(bg));
+        }
+    }
+}
+
+/// Write `s` in at most `max` columns, ending in `…` when cut. Returns the x
+/// after the last column written. The cell background is left as the field.
+fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, style: Style) -> u16 {
+    if max == 0 || x >= buf.area.right() {
+        return x;
+    }
+    let max = max.min(buf.area.right() - x);
+    if width(s) <= max {
+        return buf.set_stringn(x, y, s, max as usize, style).0;
+    }
+    let (end, _) = buf.set_stringn(x, y, s, max.saturating_sub(1) as usize, style);
+    buf.set_stringn(end, y, "…", 1, style).0
+}
+
+fn width(s: &str) -> u16 {
+    Span::raw(s).width() as u16
+}
