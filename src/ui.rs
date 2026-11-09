@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
 use crate::flow::{self, Rgb};
-use crate::spend::{Session, Summary};
+use crate::spend::{self, DayCost, Session, Summary};
 use crate::watch::Row;
 
 const TEXT: Color = Color::Rgb(0xe4, 0xeb, 0xe6);
@@ -282,9 +282,18 @@ fn draw_spend(buf: &mut Buffer, left: u16, width: u16, area: Rect, view: &View) 
     }
     hints(buf, x, right, y, &[("s", "panes"), ("q", "close")]);
 
-    let top = area.y + 3;
+    // Graphs above the table, as height allows: today first, then past days.
+    let mut top = area.y + 3;
+    if let Some(s) = spend {
+        if area.height >= 20 && !s.buckets.is_empty() {
+            top = today_graph(buf, left, width, top, &s.buckets) + 2;
+        }
+        if area.height >= 28 && s.days.len() > 1 {
+            top = days_graph(buf, left, width, top, &s.days) + 2;
+        }
+    }
     let sessions = spend.map(|s| s.sessions.as_slice()).unwrap_or(&[]);
-    let room = (area.height as usize).saturating_sub(5);
+    let room = (area.y + area.height).saturating_sub(top + 2) as usize;
     let n = sessions.len().min(room).max(1);
     shade(buf, Rect::new(left - 1, top, width + 2, n as u16 + 1), 0.42, flow::FLOOR);
 
@@ -307,6 +316,111 @@ fn draw_spend(buf: &mut Buffer, left: u16, width: u16, area: Rect, view: &View) 
     for (i, s) in sessions.iter().take(room).enumerate() {
         cols.row(buf, left, top + 1 + i as u16, s, now);
     }
+}
+
+const GRAPH_H: u16 = 4;
+const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// Today's cost by time of day, midnight to midnight, with the hours under it.
+/// Returns the row of the hour labels.
+fn today_graph(buf: &mut Buffer, left: u16, width: u16, top: u16, buckets: &[f64]) -> u16 {
+    // Widen the buckets until the whole day fits.
+    let per = [1, 2, 3, 6].into_iter().find(|k| (buckets.len() / k) as u16 <= width).unwrap_or(6);
+    let values: Vec<f64> = buckets.chunks(per).map(|c| c.iter().sum()).collect();
+    let mins = per as u64 * spend::BUCKET_SECS / 60;
+    let unit = if mins == 60 { "hour".to_string() } else { format!("{mins} min") };
+    let peak = peak(&values, |i| {
+        let m = i as u64 * mins;
+        format!("at {:02}:{:02}", m / 60, m % 60)
+    });
+    let axis = graph(buf, left, width, top, &format!("today · $ per {unit}"), peak, &values, 1, 1);
+    for hour in (0..24u64).step_by(3) {
+        let x = left + (hour * 60 / mins) as u16;
+        put(buf, x, axis, &format!("{hour:02}"), 2, Style::new().fg(DIM));
+    }
+    axis
+}
+
+/// One bar per day, oldest on the left. Returns the row of the date labels.
+fn days_graph(buf: &mut Buffer, left: u16, width: u16, top: u16, days: &[DayCost]) -> u16 {
+    // At least one column of gap between bars, and at most three of bar.
+    let n = days.len().min((width / 2) as usize);
+    let step = (width / n as u16).clamp(2, 4);
+    let shown = &days[days.len() - n..];
+    let values: Vec<f64> = shown.iter().map(|d| d.cost).collect();
+    let peak = peak(&values, |i| format!("on {}", date(&shown[i])));
+    let axis = graph(buf, left, width, top, &format!("last {n} days · $ per day"), peak, &values, step, step - 1);
+    let first = date(&shown[0]);
+    let after = put(buf, left, axis, &first, width, Style::new().fg(DIM));
+    let today = "today";
+    let x = (left + n as u16 * step - 1).saturating_sub(self::width(today));
+    if x > after + 1 {
+        put(buf, x, axis, today, self::width(today), Style::new().fg(DIM));
+    }
+    axis
+}
+
+/// A title row, `GRAPH_H` rows of bars from a zero baseline, and a row left
+/// free for labels, whose y is returned. A bar is `bar` columns wide every
+/// `step` columns. Bars are eighth blocks, so each row gives eight steps, and
+/// any cost above zero shows at least one.
+#[allow(clippy::too_many_arguments)]
+fn graph(
+    buf: &mut Buffer,
+    left: u16,
+    width: u16,
+    top: u16,
+    title: &str,
+    peak: Option<String>,
+    values: &[f64],
+    step: u16,
+    bar: u16,
+) -> u16 {
+    let axis = top + 1 + GRAPH_H;
+    shade(buf, Rect::new(left - 1, top, width + 2, GRAPH_H + 2), 0.42, flow::FLOOR);
+    let x = put(buf, left, top, title, width, Style::new().fg(MUTED));
+    if let Some(p) = peak {
+        let w = self::width(&p);
+        if left + width >= x + GAP + w {
+            put(buf, left + width - w, top, &p, w, Style::new().fg(TEXT));
+        }
+    }
+    let max = values.iter().copied().fold(0.0, f64::max);
+    if max <= 0.0 {
+        return axis;
+    }
+    let bottom = top + GRAPH_H;
+    for (i, v) in values.iter().enumerate() {
+        let x = left + i as u16 * step;
+        if x >= left + width {
+            break;
+        }
+        if *v <= 0.0 {
+            continue;
+        }
+        let eighths = ((v / max) * f64::from(GRAPH_H * 8)).round().max(1.0) as u16;
+        for row in 0..GRAPH_H {
+            let fill = eighths.saturating_sub(row * 8).min(8);
+            if fill == 0 {
+                break;
+            }
+            let cell = BLOCKS[fill as usize].repeat(bar as usize);
+            put(buf, x, bottom - row, &cell, bar, Style::new().fg(MINT));
+        }
+    }
+    axis
+}
+
+/// `peak $2.20 at 14:30`, or None when nothing was spent.
+fn peak(values: &[f64], at: impl Fn(usize) -> String) -> Option<String> {
+    let (i, v) = values.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+    (*v > 0.0).then(|| format!("peak {} {}", dollars(*v), at(i)))
+}
+
+/// `Nov 5`
+fn date(d: &DayCost) -> String {
+    format!("{} {}", MONTHS[(d.month - 1).clamp(0, 11) as usize], d.day)
 }
 
 struct SpendColumns {

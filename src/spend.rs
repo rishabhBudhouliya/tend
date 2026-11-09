@@ -1,20 +1,34 @@
 //! Agent spend, read from the log a Cursor hook appends to: one JSON line per
 //! agent turn, with its conversation, workspace, model and token counts.
 //!
-//! The log is read only. New lines are picked up each refresh from where the
-//! last read stopped, and nothing is kept once the popup closes.
+//! The log is only read. Finished days are folded into a small store,
+//! `~/.local/state/tend/spend-days.json`, with the log offset where the
+//! unfinished days begin. So opening the popup reads only today's lines, and
+//! the graph can still show past days. The store keeps token counts, not
+//! dollars, so new rates reprice the past too.
 
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Where the logger writes unless told otherwise. `TEND_SPEND_LOG` overrides it.
 const DEFAULT_LOG: &str = ".local/state/cursor-spend/spend.jsonl";
+/// The store for the default log. A log named by `TEND_SPEND_LOG` gets its
+/// store beside it instead, so a test log never mixes with the real history.
+/// `TEND_SPEND_STORE` overrides both.
+const DEFAULT_STORE: &str = ".local/state/tend/spend-days.json";
+const STORE_VERSION: u64 = 1;
+
+/// Today's graph: ten-minute buckets.
+pub const BUCKET_SECS: u64 = 600;
+pub const BUCKETS: usize = 144;
+/// How many days the history graph can show.
+pub const HISTORY_DAYS: i64 = 30;
 
 /// $ per million tokens.
 pub struct Rate {
@@ -64,6 +78,14 @@ fn without_effort(model: &str) -> String {
     parts.join("-")
 }
 
+fn price(r: &Rate, uncached: u64, cache_write: u64, cache_read: u64, output: u64) -> f64 {
+    (uncached as f64 * r.input
+        + cache_write as f64 * r.cache_write
+        + cache_read as f64 * r.cache_read
+        + output as f64 * r.output)
+        / 1e6
+}
+
 /// Token counts for one turn, as the hook sends them. `input` includes both
 /// kinds of cached input.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -75,18 +97,74 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn cost(&self, r: &Rate) -> f64 {
-        let uncached = self.input.saturating_sub(self.cache_read + self.cache_write);
-        (uncached as f64 * r.input
-            + self.cache_write as f64 * r.cache_write
-            + self.cache_read as f64 * r.cache_read
-            + self.output as f64 * r.output)
-            / 1e6
+    fn uncached(&self) -> u64 {
+        self.input.saturating_sub(self.cache_read + self.cache_write)
     }
+
+    fn cost(&self, r: &Rate) -> f64 {
+        price(r, self.uncached(), self.cache_write, self.cache_read, self.output)
+    }
+}
+
+/// One model's turns on one finished day, as kept in the store.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Totals {
+    uncached: u64,
+    cache_write: u64,
+    cache_read: u64,
+    output: u64,
+    turns: u64,
+    /// Turns that came without counts.
+    unpriced: u64,
+}
+
+impl Totals {
+    fn add(&mut self, tokens: Option<Tokens>) {
+        self.turns += 1;
+        match tokens {
+            Some(t) => {
+                self.uncached += t.uncached();
+                self.cache_write += t.cache_write;
+                self.cache_read += t.cache_read;
+                self.output += t.output;
+            }
+            None => self.unpriced += 1,
+        }
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "uncached": self.uncached, "cache_write": self.cache_write, "cache_read": self.cache_read,
+            "output": self.output, "turns": self.turns, "unpriced": self.unpriced,
+        })
+    }
+
+    fn from_json(v: &Value) -> Totals {
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        Totals {
+            uncached: n("uncached"),
+            cache_write: n("cache_write"),
+            cache_read: n("cache_read"),
+            output: n("output"),
+            turns: n("turns"),
+            unpriced: n("unpriced"),
+        }
+    }
+}
+
+/// Model name to totals, for one day.
+type Day = HashMap<String, Totals>;
+
+fn day_cost(day: &Day) -> f64 {
+    day.iter()
+        .filter_map(|(model, t)| rate_for(model).map(|(r, _)| price(r, t.uncached, t.cache_write, t.cache_read, t.output)))
+        .sum()
 }
 
 struct Turn {
     t: u64,
+    /// Byte offset of its line in the log.
+    at: u64,
     conversation: String,
     workspace: String,
     model: String,
@@ -96,7 +174,7 @@ struct Turn {
 }
 
 impl Turn {
-    fn parse(line: &str) -> Option<(String, Turn)> {
+    fn parse(line: &str, at: u64) -> Option<(String, Turn)> {
         let v: Value = serde_json::from_str(line).ok()?;
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let n = |k: &str| v.get(k).and_then(Value::as_u64);
@@ -108,6 +186,7 @@ impl Turn {
         };
         let turn = Turn {
             t: parse_ts(&s("ts"))?,
+            at,
             conversation: s("conversation_id"),
             workspace: s("workspace"),
             model: s("model"),
@@ -131,7 +210,18 @@ pub struct Summary {
     /// Turns today with no counts, or a model with no rate.
     pub unpriced: usize,
     pub sessions: Vec<Session>,
+    /// Today's cost per ten minutes, from local midnight. Empty when unread.
+    pub buckets: Vec<f64>,
+    /// Cost per day, oldest first, ending today. Starts at the first day with
+    /// any turns, at most `HISTORY_DAYS` back.
+    pub days: Vec<DayCost>,
     pub error: Option<String>,
+}
+
+pub struct DayCost {
+    pub month: i64,
+    pub day: i64,
+    pub cost: f64,
 }
 
 pub struct Session {
@@ -154,10 +244,16 @@ pub struct Session {
 
 pub struct Spend {
     path: PathBuf,
+    /// None keeps nothing on disk.
+    store: Option<PathBuf>,
+    /// Finished days, keyed `YYYY-MM-DD` in local time.
+    days: BTreeMap<String, Day>,
+    /// How far into the log has been read.
     offset: u64,
-    /// A line still being written when the file was last read.
-    partial: String,
-    /// Keyed by generation, so a turn both hooks report counts once.
+    /// The start of a line still being written when the log was last read.
+    partial: Vec<u8>,
+    /// Unfinished days' turns, keyed by generation so a turn both hooks report
+    /// counts once.
     turns: HashMap<String, Turn>,
     unkeyed: u64,
     utc_offset: i64,
@@ -165,20 +261,28 @@ pub struct Spend {
 
 impl Spend {
     pub fn new() -> Spend {
-        let path = std::env::var_os("TEND_SPEND_LOG").map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(DEFAULT_LOG)
-        });
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let named = std::env::var_os("TEND_SPEND_LOG").map(PathBuf::from);
+        let store = match (std::env::var_os("TEND_SPEND_STORE"), &named) {
+            (Some(store), _) => PathBuf::from(store),
+            (None, Some(log)) => PathBuf::from(format!("{}.days.json", log.display())),
+            (None, None) => home.join(DEFAULT_STORE),
+        };
+        let path = named.unwrap_or_else(|| home.join(DEFAULT_LOG));
+        let (offset, days) = load_store(&store, &path);
         Spend {
             path,
-            offset: 0,
-            partial: String::new(),
+            store: Some(store),
+            days,
+            offset,
+            partial: Vec::new(),
             turns: HashMap::new(),
             unkeyed: 0,
             utc_offset: local_utc_offset(),
         }
     }
 
-    /// Read what was appended since the last call, then sum up today.
+    /// Read what was appended since the last call, then sum up.
     pub fn update(&mut self) -> Summary {
         if let Err(e) = self.read_new() {
             let error = if e.kind() == std::io::ErrorKind::NotFound {
@@ -196,7 +300,8 @@ impl Spend {
         let mut file = File::open(&self.path)?;
         let len = file.metadata()?.len();
         if len < self.offset {
-            // Truncated or replaced: start over.
+            // Truncated or replaced: read it again. Days already in the store
+            // are skipped, so they don't count twice.
             self.offset = 0;
             self.partial.clear();
             self.turns.clear();
@@ -204,21 +309,25 @@ impl Spend {
         file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
+        let mut at = self.offset - self.partial.len() as u64;
         self.offset += bytes.len() as u64;
-        self.partial.push_str(&String::from_utf8_lossy(&bytes));
-        let done = match self.partial.rfind('\n') {
-            Some(i) => i + 1,
-            None => return Ok(()),
-        };
-        let lines: String = self.partial.drain(..done).collect();
-        for line in lines.lines() {
-            self.add_line(line);
+        self.partial.extend_from_slice(&bytes);
+        let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') else { return Ok(()) };
+        let done: Vec<u8> = self.partial.drain(..=end).collect();
+        for line in done.split(|&b| b == b'\n') {
+            if let Ok(text) = std::str::from_utf8(line) {
+                self.add_line(text, at);
+            }
+            at += line.len() as u64 + 1;
         }
         Ok(())
     }
 
-    fn add_line(&mut self, line: &str) {
-        let Some((generation, turn)) = Turn::parse(line) else { return };
+    fn add_line(&mut self, line: &str, at: u64) {
+        let Some((generation, turn)) = Turn::parse(line, at) else { return };
+        if self.days.contains_key(&self.day_key(turn.t)) {
+            return;
+        }
         let key = if generation.is_empty() {
             self.unkeyed += 1;
             format!("unkeyed-{}", self.unkeyed)
@@ -233,17 +342,59 @@ impl Spend {
         }
     }
 
-    fn summary(&mut self, now: u64) -> Summary {
-        let midnight = local_midnight(now, self.utc_offset);
-        // Keep what the last hour still needs across midnight.
-        let keep_from = midnight.min(now.saturating_sub(3600));
-        self.turns.retain(|_, t| t.t >= keep_from);
+    /// Move whole days into the store once they ended more than an hour ago,
+    /// so the last-hour figure never needs a stored day. A whole day moves at
+    /// once, so a day is either all stored or all read from the log.
+    fn fold(&mut self, now: u64) {
+        let cutoff = local_midnight(now.saturating_sub(3600), self.utc_offset);
+        let old: Vec<String> = self.turns.iter().filter(|(_, t)| t.t < cutoff).map(|(k, _)| k.clone()).collect();
+        if old.is_empty() {
+            return;
+        }
+        for key in old {
+            let Some(turn) = self.turns.remove(&key) else { continue };
+            let day = self.day_key(turn.t);
+            self.days.entry(day).or_default().entry(turn.model).or_default().add(turn.tokens);
+        }
+        // Next time, start reading where the oldest day still in memory starts.
+        let resume = self.turns.values().map(|t| t.at).min().unwrap_or(self.offset - self.partial.len() as u64);
+        // The store is only a cache of the log, so a failed write costs a
+        // slower start next time, nothing more.
+        let _ = self.save(resume);
+    }
 
-        let mut s = Summary::default();
+    fn save(&self, offset: u64) -> std::io::Result<()> {
+        let Some(path) = &self.store else { return Ok(()) };
+        let days: serde_json::Map<String, Value> = self
+            .days
+            .iter()
+            .map(|(day, models)| {
+                let models: serde_json::Map<String, Value> =
+                    models.iter().map(|(m, t)| (m.clone(), t.to_json())).collect();
+                (day.clone(), Value::Object(models))
+            })
+            .collect();
+        let doc = json!({ "version": STORE_VERSION, "log": self.path, "offset": offset, "days": days });
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        // Write then rename, so a reader never sees half a file.
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, doc.to_string())?;
+        fs::rename(&tmp, path)
+    }
+
+    fn summary(&mut self, now: u64) -> Summary {
+        self.fold(now);
+        let midnight = local_midnight(now, self.utc_offset);
+
+        let mut s = Summary { buckets: vec![0.0; BUCKETS], ..Summary::default() };
+        let mut by_day: HashMap<String, f64> = HashMap::new();
         let mut sessions: HashMap<&str, Session> = HashMap::new();
         for turn in self.turns.values() {
             let cost = turn.cost();
             let c = cost.map_or(0.0, |(c, _)| c);
+            *by_day.entry(self.day_key(turn.t)).or_default() += c;
             if turn.t + 3600 >= now {
                 s.last_hour += c;
             }
@@ -254,6 +405,7 @@ impl Spend {
                 continue;
             }
             s.today += c;
+            s.buckets[(((turn.t - midnight) / BUCKET_SECS) as usize).min(BUCKETS - 1)] += c;
             if cost.is_none() {
                 s.unpriced += 1;
             }
@@ -286,8 +438,59 @@ impl Spend {
         }
         s.sessions = sessions.into_values().collect();
         s.sessions.sort_by(|a, b| b.last.cmp(&a.last));
+
+        let today = local_day(now, self.utc_offset);
+        let mut first_seen = None;
+        for n in today - (HISTORY_DAYS - 1)..=today {
+            let (year, month, day) = civil_from_days(n);
+            let key = format!("{year:04}-{month:02}-{day:02}");
+            let stored = self.days.get(&key);
+            let fresh = by_day.get(&key);
+            if first_seen.is_none() && (stored.is_some() || fresh.is_some()) {
+                first_seen = Some(s.days.len());
+            }
+            let cost = stored.map_or(0.0, day_cost) + fresh.copied().unwrap_or(0.0);
+            s.days.push(DayCost { month, day, cost });
+        }
+        s.days.drain(..first_seen.unwrap_or(s.days.len() - 1));
         s
     }
+
+    fn day_key(&self, t: u64) -> String {
+        let (y, m, d) = civil_from_days(local_day(t, self.utc_offset));
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+}
+
+/// The store's log offset and days. A store that can't be read, or was
+/// written for another log, starts over from the top of the log, which
+/// rebuilds it.
+fn load_store(path: &PathBuf, log: &std::path::Path) -> (u64, BTreeMap<String, Day>) {
+    let empty = (0, BTreeMap::new());
+    let Ok(text) = fs::read_to_string(path) else { return empty };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return empty };
+    if v.get("version").and_then(Value::as_u64) != Some(STORE_VERSION)
+        || v.get("log").and_then(Value::as_str) != log.to_str()
+    {
+        return empty;
+    }
+    let offset = v.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let days = v
+        .get("days")
+        .and_then(Value::as_object)
+        .map(|days| {
+            days.iter()
+                .map(|(day, models)| {
+                    let models = models
+                        .as_object()
+                        .map(|m| m.iter().map(|(name, t)| (name.clone(), Totals::from_json(t))).collect())
+                        .unwrap_or_default();
+                    (day.clone(), models)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (offset, days)
 }
 
 /// Seconds east of UTC, from `date`. std has no time zone support.
@@ -313,9 +516,13 @@ fn parse_offset(s: &str) -> Option<i64> {
     Some(sign * (h * 3600 + m * 60))
 }
 
+/// Days since 1970-01-01 in local time.
+fn local_day(t: u64, utc_offset: i64) -> i64 {
+    (t as i64 + utc_offset).div_euclid(86400)
+}
+
 fn local_midnight(now: u64, utc_offset: i64) -> u64 {
-    let local = now as i64 + utc_offset;
-    (local - local.rem_euclid(86400) - utc_offset) as u64
+    (local_day(now, utc_offset) * 86400 - utc_offset) as u64
 }
 
 /// `2026-11-09T19:52:24+00:00` -> Unix seconds.
@@ -343,6 +550,19 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
+/// The inverse of `days_from_civil`: (year, month, day).
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,8 +570,10 @@ mod tests {
     fn spend() -> Spend {
         Spend {
             path: PathBuf::new(),
+            store: None,
+            days: BTreeMap::new(),
             offset: 0,
-            partial: String::new(),
+            partial: Vec::new(),
             turns: HashMap::new(),
             unkeyed: 0,
             utc_offset: -5 * 3600,
@@ -372,6 +594,17 @@ mod tests {
         v.to_string()
     }
 
+    fn ts(s: &str) -> u64 {
+        parse_ts(s).unwrap()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tend-spend-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn timestamps() {
         assert_eq!(parse_ts("1970-01-01T00:00:00+00:00"), Some(0));
@@ -380,7 +613,13 @@ mod tests {
         assert_eq!(parse_ts("2026-11-09T19:52:24Z"), Some(1_794_253_944));
         assert_eq!(parse_ts("yesterday"), None);
         // 2026-11-09 19:52 UTC is 14:52 in New York; midnight there is 05:00 UTC.
-        assert_eq!(local_midnight(1_794_253_944, -5 * 3600), parse_ts("2026-11-09T05:00:00+00:00").unwrap());
+        assert_eq!(local_midnight(1_794_253_944, -5 * 3600), ts("2026-11-09T05:00:00+00:00"));
+        for n in [-1, 0, 59, 60, 365, 20_401, 20_766] {
+            let (y, m, d) = civil_from_days(n);
+            assert_eq!(days_from_civil(y, m, d), n);
+        }
+        assert_eq!(civil_from_days(days_from_civil(2026, 2, 28) + 1), (2026, 3, 1));
+        assert_eq!(spend().day_key(ts("2026-11-09T04:59:59+00:00")), "2026-11-08");
     }
 
     #[test]
@@ -405,12 +644,12 @@ mod tests {
     #[test]
     fn one_turn_from_two_hooks_counts_once() {
         let mut s = spend();
-        let ts = "2026-11-09T19:00:00+00:00";
-        s.add_line(&line("stop", "g1", ts, Some([2_000_000, 0, 1_000_000, 0])));
-        s.add_line(&line("afterAgentResponse", "g1", ts, Some([1_000_000, 0, 0, 0])));
-        s.add_line(&line("afterAgentResponse", "g1", ts, Some([1_000_000, 0, 0, 0])));
-        s.add_line(&line("stop", "g1", ts, Some([2_000_000, 0, 1_000_000, 0])));
-        let sum = s.summary(parse_ts("2026-11-09T19:01:00+00:00").unwrap());
+        let t = "2026-11-09T19:00:00+00:00";
+        s.add_line(&line("stop", "g1", t, Some([2_000_000, 0, 1_000_000, 0])), 0);
+        s.add_line(&line("afterAgentResponse", "g1", t, Some([1_000_000, 0, 0, 0])), 0);
+        s.add_line(&line("afterAgentResponse", "g1", t, Some([1_000_000, 0, 0, 0])), 0);
+        s.add_line(&line("stop", "g1", t, Some([2_000_000, 0, 1_000_000, 0])), 0);
+        let sum = s.summary(ts("2026-11-09T19:01:00+00:00"));
         assert_eq!(sum.sessions.len(), 1);
         assert!((sum.today - 5.25).abs() < 1e-9, "{}", sum.today);
     }
@@ -418,12 +657,12 @@ mod tests {
     #[test]
     fn stop_fills_in_a_response_without_counts() {
         let mut s = spend();
-        let ts = "2026-11-09T19:00:00+00:00";
-        s.add_line(&line("afterAgentResponse", "g1", ts, None));
-        s.add_line(&line("stop", "g1", ts, Some([1_000_000, 0, 0, 0])));
+        let t = "2026-11-09T19:00:00+00:00";
+        s.add_line(&line("afterAgentResponse", "g1", t, None), 0);
+        s.add_line(&line("stop", "g1", t, Some([1_000_000, 0, 0, 0])), 0);
         // A late line without counts doesn't undo it.
-        s.add_line(&line("afterAgentResponse", "g1", ts, None));
-        let sum = s.summary(parse_ts("2026-11-09T19:01:00+00:00").unwrap());
+        s.add_line(&line("afterAgentResponse", "g1", t, None), 0);
+        let sum = s.summary(ts("2026-11-09T19:01:00+00:00"));
         assert_eq!(sum.unpriced, 0);
         assert!((sum.today - 5.25).abs() < 1e-9);
     }
@@ -432,33 +671,84 @@ mod tests {
     fn windows_and_unpriced() {
         let mut s = spend();
         let m = 1_000_000;
-        s.add_line(&line("afterAgentResponse", "a", "2026-11-09T04:30:00+00:00", Some([m, 0, 0, 0]))); // yesterday local, 90 min ago
-        s.add_line(&line("afterAgentResponse", "b", "2026-11-09T05:30:00+00:00", Some([m, 0, 0, 0]))); // 30 min ago
-        s.add_line(&line("afterAgentResponse", "c", "2026-11-09T05:55:00+00:00", Some([0, 0, 0, m]))); // 5 min ago
-        s.add_line(&line("afterAgentResponse", "d", "2026-11-09T05:56:00+00:00", None));
-        let sum = s.summary(parse_ts("2026-11-09T06:00:00+00:00").unwrap());
+        s.add_line(&line("afterAgentResponse", "a", "2026-11-09T04:30:00+00:00", Some([m, 0, 0, 0])), 0); // yesterday local, 90 min ago
+        s.add_line(&line("afterAgentResponse", "b", "2026-11-09T05:30:00+00:00", Some([m, 0, 0, 0])), 0); // 30 min ago
+        s.add_line(&line("afterAgentResponse", "c", "2026-11-09T05:55:00+00:00", Some([0, 0, 0, m])), 0); // 5 min ago
+        s.add_line(&line("afterAgentResponse", "d", "2026-11-09T05:56:00+00:00", None), 0);
+        let sum = s.summary(ts("2026-11-09T06:00:00+00:00"));
         assert!((sum.today - (5.25 + 20.25)).abs() < 1e-9, "{}", sum.today);
         assert!((sum.last_hour - (5.25 + 20.25)).abs() < 1e-9);
         assert!((sum.last_10m - 20.25).abs() < 1e-9);
         assert_eq!(sum.unpriced, 1);
         assert!(sum.sessions[0].partial);
         assert_eq!(sum.sessions[0].output, m);
+        // 05:30 UTC is 00:30 local, the fourth ten-minute bucket.
+        assert!((sum.buckets[3] - 5.25).abs() < 1e-9);
+        assert!((sum.buckets[5] - 20.25).abs() < 1e-9);
+        // Yesterday was folded away from the turns, but still shows as a day.
+        let days: Vec<_> = sum.days.iter().map(|d| (d.day, (d.cost * 100.0).round() / 100.0)).collect();
+        assert_eq!(days, [(8, 5.25), (9, 25.5)]);
     }
 
     #[test]
     fn reads_only_whole_lines() {
-        let dir = std::env::temp_dir().join(format!("tend-spend-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("lines");
         let path = dir.join("spend.jsonl");
         let first = line("afterAgentResponse", "g1", "2026-11-09T19:00:00+00:00", Some([1_000_000, 0, 0, 0]));
         let second = line("afterAgentResponse", "g2", "2026-11-09T19:00:00+00:00", Some([1_000_000, 0, 0, 0]));
-        std::fs::write(&path, format!("{first}\n{}", &second[..10])).unwrap();
+        fs::write(&path, format!("{first}\n{}", &second[..10])).unwrap();
         let mut s = Spend { path: path.clone(), ..spend() };
         s.read_new().unwrap();
         assert_eq!(s.turns.len(), 1);
-        std::fs::write(&path, format!("{first}\n{second}\n")).unwrap();
+        fs::write(&path, format!("{first}\n{second}\n")).unwrap();
         s.read_new().unwrap();
         assert_eq!(s.turns.len(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(s.turns["g2"].at, first.len() as u64 + 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finished_days_move_to_the_store() {
+        let dir = scratch("store");
+        let log = dir.join("spend.jsonl");
+        let store = dir.join("days.json");
+        let m = 1_000_000;
+        let lines = [
+            line("afterAgentResponse", "a", "2026-11-07T15:00:00+00:00", Some([0, 0, 0, m])),
+            line("afterAgentResponse", "b", "2026-11-08T15:00:00+00:00", Some([m, 0, 0, 0])),
+            line("afterAgentResponse", "b", "2026-11-08T15:00:00+00:00", Some([m, 0, 0, 0])),
+            line("afterAgentResponse", "c", "2026-11-08T16:00:00+00:00", None),
+            line("afterAgentResponse", "d", "2026-11-09T15:00:00+00:00", Some([0, 0, m, 0])),
+        ];
+        fs::write(&log, lines.join("\n") + "\n").unwrap();
+        let now = ts("2026-11-09T16:00:00+00:00");
+
+        let mut first = Spend { path: log.clone(), store: Some(store.clone()), ..spend() };
+        first.read_new().unwrap();
+        let sum = first.summary(now);
+        assert_eq!(first.turns.len(), 1, "only today stays in memory");
+        let costs: Vec<f64> = sum.days.iter().map(|d| (d.cost * 100.0).round() / 100.0).collect();
+        assert_eq!(costs, [20.25, 5.25, 0.45]);
+
+        // A fresh start reads the store, and the log only from today's line.
+        let (offset, days) = load_store(&store, &log);
+        assert!(load_store(&store, std::path::Path::new("/other/log")).1.is_empty(), "another log's store is ignored");
+        let today_at = lines[..4].iter().map(|l| l.len() as u64 + 1).sum::<u64>();
+        assert_eq!(offset, today_at);
+        assert_eq!(days["2026-11-08"]["claude-opus-5-5-high"].turns, 2);
+        assert_eq!(days["2026-11-08"]["claude-opus-5-5-high"].unpriced, 1);
+        let mut second = Spend { path: log.clone(), store: Some(store.clone()), days, offset, ..spend() };
+        second.read_new().unwrap();
+        let again: Vec<f64> = second.summary(now).days.iter().map(|d| (d.cost * 100.0).round() / 100.0).collect();
+        assert_eq!(again, costs);
+
+        // Read from the top again, as after a truncated log: stored days are
+        // skipped, not counted twice.
+        let (_, days) = load_store(&store, &log);
+        let mut third = Spend { path: log, store: Some(store), days, ..spend() };
+        third.read_new().unwrap();
+        let from_top: Vec<f64> = third.summary(now).days.iter().map(|d| (d.cost * 100.0).round() / 100.0).collect();
+        assert_eq!(from_top, costs);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

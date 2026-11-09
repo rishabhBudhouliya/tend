@@ -2,7 +2,7 @@
 
 A small TUI that opens in a tmux popup and shows, on one screen, what every pane is doing: which agent runs there, which repo and branch it's on, how long it has been quiet, and what you last asked it. A second view shows what the agents have cost today.
 
-It only reads. It changes nothing in tmux, in the agents or in any config, has no daemon, keeps no state on disk, and costs nothing once the popup is closed.
+It only reads. It changes nothing in tmux, in the agents or in any config, has no daemon, and costs nothing once the popup is closed. The one file it writes is a small store of past days' spend, `~/.local/state/tend/spend-days.json`.
 
 ## Install
 
@@ -44,12 +44,27 @@ Under the table, the selected pane: the last prompt you sent it, with how long a
 
 The spend view reads one log, `~/.local/state/cursor-spend/spend.jsonl`, or the path in `TEND_SPEND_LOG`. A Cursor hook outside this repo appends one JSON line per agent turn, with the conversation, workspace, model and token counts. `tend` never writes it.
 
-The header shows today's total, the last hour and the last 10 minutes. Under it is one row per conversation today, most recent first, with its repo and branch, model, cache reads, cache writes, output tokens, cost and how long ago its last turn was.
+The header shows today's total, the last hour and the last 10 minutes. Under it are two bar graphs, as the popup's height allows:
+
+- Today's cost per 10 minutes, midnight to midnight. A narrow popup widens the buckets to 20, 30 or 60 minutes so the whole day fits.
+- Cost per day for up to the last 30 days.
+
+Each graph labels its peak. Under them is one row per conversation today, most recent first, with its repo and branch, model, cache reads, cache writes, output tokens, cost and how long ago its last turn was.
 
 - Cost uses the per-model rates in `src/spend.rs`. They are fitted to a Cursor usage export with `scripts/fit_rates.py`, because Cursor bills above list price.
 - A model with no rate of its own borrows the rate of the same model at another effort level. Its cost is marked `~`.
 - A turn with no token counts, or a model with no rate at all, is unpriced. It counts in the header, and its row's cost is marked `≥` because it's a lower bound.
 - A turn reported by both the response hook and the stop hook counts once.
+
+### The store
+
+Re-reading the whole log on every open would get slow as it grows. So an hour after midnight, `tend` folds the finished day into `~/.local/state/tend/spend-days.json`, together with the log offset where the unfinished days start. The next open reads only from there.
+
+- The store keeps token counts per model, not dollars, so new rates reprice past days too.
+- A day is folded whole. Log lines for a day already in the store are skipped, so re-reading the log from the top never counts a day twice.
+- The store names the log it came from. A store for another log is ignored and rebuilt.
+- With `TEND_SPEND_LOG` set, the store goes beside that log as `<log>.days.json`, so a test log never mixes with the real history. `TEND_SPEND_STORE` overrides the path.
+- It is only a cache of the log. Delete it and the next open rebuilds it.
 
 ## How it works
 
@@ -58,7 +73,7 @@ The header shows today's total, the last hour and the last 10 minutes. Under it 
 - **Your last prompt** comes from the agents' own files, read only:
   - claude: `~/.claude/sessions/<pid>.json` gives the session, `~/.claude/history.jsonl` the prompts.
   - cursor-agent: `lsof` finds the chat it has open, whose `prompt_history.json` lists the prompts.
-- **Spend:** each second, the lines appended to the spend log since the last read.
+- **Spend:** each second, the lines appended to the spend log since the last read. The day store is written once a day, when a day is folded.
 - **Background:** a port of the hero shader on [llm.recurse.com](https://llm.recurse.com/), drawn with half-block characters at 12 fps, redrawing only the cells whose colour has moved.
 
 ## Limits
