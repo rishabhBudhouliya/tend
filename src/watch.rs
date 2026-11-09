@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::git;
 use crate::procs::Procs;
 use crate::prompts::{Prompt, Prompts};
+use crate::spend::{self, Spend};
 use crate::tmux;
 
 /// A pane whose screen changed this recently is `active`.
@@ -46,6 +47,7 @@ pub struct Snapshot {
     pub rows: Vec<Row>,
     pub windows: usize,
     pub error: Option<String>,
+    pub spend: spend::Summary,
 }
 
 struct Track {
@@ -59,14 +61,19 @@ pub fn spawn(tx: Sender<Snapshot>) {
     thread::spawn(move || {
         let mut tracks: HashMap<String, Track> = HashMap::new();
         let mut prompts = Prompts::default();
+        let mut spend = Spend::new();
         // The table first, without prompts: the first read of claude's
         // history is the whole file. Prompts follow straight after.
-        if tx.send(refresh(&mut tracks, None)).is_err() {
+        let mut first = refresh(&mut tracks, None);
+        first.spend = spend_summary(&mut spend);
+        if tx.send(first).is_err() {
             return;
         }
         loop {
             let started = Instant::now();
-            if tx.send(refresh(&mut tracks, Some(&mut prompts))).is_err() {
+            let mut snap = refresh(&mut tracks, Some(&mut prompts));
+            snap.spend = spend_summary(&mut spend);
+            if tx.send(snap).is_err() {
                 return;
             }
             thread::sleep(Duration::from_secs(1).saturating_sub(started.elapsed()));
@@ -77,7 +84,7 @@ pub fn spawn(tx: Sender<Snapshot>) {
 fn refresh(tracks: &mut HashMap<String, Track>, mut prompts: Option<&mut Prompts>) -> Snapshot {
     let panes = match tmux::list_panes() {
         Ok(p) => p,
-        Err(e) => return Snapshot { rows: vec![], windows: 0, error: Some(e.to_string()) },
+        Err(e) => return Snapshot { rows: vec![], windows: 0, error: Some(e.to_string()), spend: Default::default() },
     };
 
     // ps, the captures and new prompt history are independent; run them together.
@@ -154,7 +161,15 @@ fn refresh(tracks: &mut HashMap<String, Track>, mut prompts: Option<&mut Prompts
 
     // Longest quiet first; ties keep tmux order.
     rows.sort_by_key(|r| r.changed);
-    Snapshot { rows, windows, error: None }
+    Snapshot { rows, windows, error: None, spend: Default::default() }
+}
+
+fn spend_summary(spend: &mut Spend) -> spend::Summary {
+    let mut summary = spend.update();
+    for session in &mut summary.sessions {
+        (session.place, session.branch) = place_and_branch(std::path::Path::new(&session.workspace));
+    }
+    summary
 }
 
 fn place_and_branch(path: &std::path::Path) -> (String, String) {

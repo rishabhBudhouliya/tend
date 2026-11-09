@@ -1,6 +1,6 @@
 # tend
 
-A small TUI that opens in a tmux popup and shows, on one screen, what every pane is doing: which agent runs there, which repo and branch it's on, how long it has been quiet, and what you last asked it.
+A small TUI that opens in a tmux popup and shows, on one screen, what every pane is doing: which agent runs there, which repo and branch it's on, how long it has been quiet, and what you last asked it. A second view shows what the agents have cost today.
 
 It only reads. It changes nothing in tmux, in the agents or in any config, has no daemon, keeps no state on disk, and costs nothing once the popup is closed.
 
@@ -22,6 +22,7 @@ Drop `-B` to keep tmux's popup border.
 
 - `j` / `k` or the arrow keys move the selection.
 - Enter jumps to the pane and closes the popup.
+- `s` switches between the panes and the spend view.
 - `q`, Esc or Ctrl-C close the popup.
 
 ## What it shows
@@ -39,6 +40,17 @@ One row per pane, longest quiet first:
 
 Under the table, the selected pane: the last prompt you sent it, with how long ago, and its latest output.
 
+## Spend
+
+The spend view reads one log, `~/.local/state/cursor-spend/spend.jsonl`, or the path in `TEND_SPEND_LOG`. A Cursor hook outside this repo appends one JSON line per agent turn, with the conversation, workspace, model and token counts. `tend` never writes it.
+
+The header shows today's total, the last hour and the last 10 minutes. Under it is one row per conversation today, most recent first, with its repo and branch, model, cache reads, cache writes, output tokens, cost and how long ago its last turn was.
+
+- Cost uses the per-model rates in `src/spend.rs`. They are fitted to a Cursor usage export with `scripts/fit_rates.py`, because Cursor bills above list price.
+- A model with no rate of its own borrows the rate of the same model at another effort level. Its cost is marked `~`.
+- A turn with no token counts, or a model with no rate at all, is unpriced. It counts in the header, and its row's cost is marked `≥` because it's a lower bound.
+- A turn reported by both the response hook and the stop hook counts once.
+
 ## How it works
 
 - **Panes:** one `tmux list-panes`, one `ps` and one `capture-pane` per pane, each second.
@@ -46,6 +58,7 @@ Under the table, the selected pane: the last prompt you sent it, with how long a
 - **Your last prompt** comes from the agents' own files, read only:
   - claude: `~/.claude/sessions/<pid>.json` gives the session, `~/.claude/history.jsonl` the prompts.
   - cursor-agent: `lsof` finds the chat it has open, whose `prompt_history.json` lists the prompts.
+- **Spend:** each second, the lines appended to the spend log since the last read.
 - **Background:** a port of the hero shader on [llm.recurse.com](https://llm.recurse.com/), drawn with half-block characters at 12 fps, redrawing only the cells whose colour has moved.
 
 ## Limits
@@ -54,3 +67,4 @@ Under the table, the selected pane: the last prompt you sent it, with how long a
 - tmux keeps activity per window, not per pane, so a quiet pane next to a busy one reads `active` until it has been watched for a few seconds.
 - The agents' file layouts aren't public formats. If one changes, the prompt line disappears and nothing else breaks.
 - One tmux server, the default socket, this machine only.
+- The spend rates go stale when Cursor changes prices. Fit them again from a new export.

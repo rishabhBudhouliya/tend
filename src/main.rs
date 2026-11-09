@@ -4,6 +4,7 @@ mod flow;
 mod git;
 mod procs;
 mod prompts;
+mod spend;
 mod tmux;
 mod ui;
 mod watch;
@@ -41,6 +42,7 @@ fn run(terminal: &mut DefaultTerminal, rx: Receiver<Snapshot>) -> io::Result<Opt
     let mut selected = 0usize;
     // Selection follows the pane, not the position, as rows re-sort.
     let mut selected_id: Option<String> = None;
+    let mut spend_mode = false;
 
     loop {
         while let Ok(next) = rx.try_recv() {
@@ -60,6 +62,8 @@ fn run(terminal: &mut DefaultTerminal, rx: Receiver<Snapshot>) -> io::Result<Opt
                 windows: snap.as_ref().map_or(0, |s| s.windows),
                 loading: snap.is_none(),
                 error: snap.as_ref().and_then(|s| s.error.as_deref()),
+                spend_mode,
+                spend: snap.as_ref().map(|s| &s.spend),
                 // the shader's clock, from where its still frame sits
                 t: 12.0 + start.elapsed().as_secs_f32(),
             };
@@ -77,6 +81,9 @@ fn run(terminal: &mut DefaultTerminal, rx: Receiver<Snapshot>) -> io::Result<Opt
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
+            KeyCode::Char('s') => spend_mode = !spend_mode,
+            // The spend view has no selection.
+            _ if spend_mode => {}
             KeyCode::Char('j') | KeyCode::Down => selected = (selected + 1).min(rows.len().saturating_sub(1)),
             KeyCode::Char('k') | KeyCode::Up => selected = selected.saturating_sub(1),
             KeyCode::Enter => {
