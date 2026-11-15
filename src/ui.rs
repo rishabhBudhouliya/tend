@@ -1,362 +1,467 @@
 //! Layout and text, drawn straight into the buffer over the moving field.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
-use crate::flow::{self, Rgb};
-use crate::spend::{self, DayCost, Session, Summary};
-use crate::watch::Row;
+use crate::clock;
+use crate::cursor::Limits;
+use crate::flow;
+use crate::report::{self, Cause, DayCost, Range, Report};
+use crate::worker::{Snapshot, Status};
 
 const TEXT: Color = Color::Rgb(0xe4, 0xeb, 0xe6);
+const SOFT: Color = Color::Rgb(0xcf, 0xd9, 0xd2);
 const MUTED: Color = Color::Rgb(0x9a, 0xae, 0xa1);
 const DIM: Color = Color::Rgb(0x66, 0x7d, 0x70);
 const MINT: Color = Color::Rgb(0x74, 0xe0, 0xa6);
 const AMBER: Color = Color::Rgb(0xe6, 0xc2, 0x7a);
-const SELECTED: Rgb = flow::rgb(0x27, 0x45, 0x36);
 
 const GAP: u16 = 2;
-const PREVIEW_MAX: usize = 10;
-/// Width of the `you` / `reply` labels in the preview, with their indent.
-const LABEL: u16 = 9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Overview,
+    Sessions,
+    Cache,
+}
+
+const TABS: [(Tab, &str); 3] = [(Tab::Overview, "overview"), (Tab::Sessions, "sessions"), (Tab::Cache, "cache")];
+
+impl Tab {
+    pub fn next(self) -> Tab {
+        let i = TABS.iter().position(|(t, _)| *t == self).unwrap_or(0);
+        TABS[(i + 1) % TABS.len()].0
+    }
+
+    pub fn prev(self) -> Tab {
+        let i = TABS.iter().position(|(t, _)| *t == self).unwrap_or(0);
+        TABS[(i + TABS.len() - 1) % TABS.len()].0
+    }
+}
 
 pub struct View<'a> {
-    pub rows: &'a [Row],
-    pub selected: usize,
-    pub windows: usize,
-    pub loading: bool,
-    pub error: Option<&'a str>,
-    /// Show spend instead of panes.
-    pub spend_mode: bool,
-    pub spend: Option<&'a Summary>,
+    pub report: Option<&'a Report>,
+    pub snap: Option<&'a Snapshot>,
+    pub tab: Tab,
+    pub range: Range,
+    /// Rows scrolled in a table; clamped here to what there is.
+    pub scroll: &'a mut usize,
+    pub utc_offset: i64,
     pub t: f32,
 }
 
-pub fn draw(frame: &mut Frame, field: &mut flow::Field, view: &View) {
+/// The usable rows and columns, inside the padding.
+struct Area {
+    left: u16,
+    width: u16,
+    top: u16,
+    bottom: u16,
+}
+
+impl Area {
+    fn right(&self) -> u16 {
+        self.left + self.width
+    }
+}
+
+pub fn draw(frame: &mut Frame, field: &mut flow::Field, view: View) {
     let area = frame.area();
     let buf = frame.buffer_mut();
     field.paint(buf, area, view.t);
-    if area.width < 30 || area.height < 8 {
+    if area.width < 40 || area.height < 10 {
         return;
     }
-    let now = Instant::now();
-    let left = area.x + 2;
-    let width = area.width - 4;
-    let right = left + width;
+    let a = Area { left: area.x + 2, width: area.width - 4, top: area.y + 3, bottom: area.y + area.height - 2 };
+    header(buf, &a, area.y + 1, &view);
+    footer(buf, &a, area.y + area.height - 1, &view);
 
-    if view.spend_mode {
-        draw_spend(buf, left, width, area, view);
+    // Nothing saved and nothing fetched yet: say why rather than show zeros.
+    let waiting = view.snap.is_none_or(|s| s.events.is_empty() && s.fetched.is_none());
+    let Some(r) = view.report.filter(|_| !waiting) else {
+        let msg = match view.snap.map(|s| &s.status) {
+            Some(Status::Failed(e)) => (e.as_str(), AMBER),
+            _ => ("fetching usage from cursor.com…", MUTED),
+        };
+        panel_message(buf, &a, a.top, msg);
         return;
-    }
-    header(buf, left, right, area.y + 1, view);
-
-    // Rows: pad, header, gap, column titles, table…, gap, preview title,
-    // [your prompt, gap], preview…, pad
-    let asked = view.rows.get(view.selected).and_then(|r| r.prompt.as_ref());
-    let body = (area.height as usize).saturating_sub(7 + if asked.is_some() { 2 } else { 0 });
-    let preview_n = match view.rows.get(view.selected) {
-        Some(r) => r.preview.len().min(PREVIEW_MAX).min(body.saturating_sub(view.rows.len()).max(body / 3)),
-        None => 0,
     };
-    let table_n = body.saturating_sub(preview_n).min(view.rows.len()).max(1);
-    let table_top = area.y + 3;
-
-    let panel = Rect::new(left - 1, table_top, width + 2, table_n as u16 + 1);
-    shade(buf, panel, 0.42, flow::FLOOR);
-
-    if view.loading || view.error.is_some() || view.rows.is_empty() {
-        let (msg, color) = match (view.loading, view.error) {
-            (true, _) => ("reading tmux…", MUTED),
-            (_, Some(e)) => (e, AMBER),
-            _ => ("no panes", MUTED),
-        };
-        put(buf, left + 1, table_top + 1, msg, width - 1, Style::new().fg(color));
-        return;
-    }
-
-    let cols = Columns::fit(view.rows, width, now);
-    cols.titles(buf, left, table_top);
-    let offset = view.selected.saturating_sub(table_n - 1);
-    for (i, row) in view.rows.iter().enumerate().skip(offset).take(table_n) {
-        let y = table_top + 1 + (i - offset) as u16;
-        let selected = i == view.selected;
-        if selected {
-            shade(buf, Rect::new(left - 1, y, width + 2, 1), 0.85, SELECTED);
-            put(buf, left - 1, y, "▌", 1, Style::new().fg(MINT));
-        }
-        cols.row(buf, left, y, row, selected, now);
-    }
-
-    // A peek at the selected pane, right under the table: what you last asked
-    // and what it last said, so a question can be read without jumping there.
-    if let Some(row) = view.rows.get(view.selected).filter(|_| preview_n > 0) {
-        let top = table_top + 2 + table_n as u16;
-        let extra = if asked.is_some() { 2 } else { 0 };
-        shade(buf, Rect::new(left - 1, top, width + 2, preview_n as u16 + 1 + extra), 0.55, flow::FLOOR);
-        let mut x = put(buf, left, top, "▾ ", 2, Style::new().fg(MINT));
-        x = put(buf, x, top, &row.target, width, Style::new().fg(TEXT).add_modifier(Modifier::BOLD));
-        put(buf, x + GAP, top, &row.agent, right.saturating_sub(x + GAP), Style::new().fg(MUTED));
-
-        let label = Style::new().fg(MINT).add_modifier(Modifier::BOLD);
-        let body_x = left + LABEL;
-        let body_w = width - LABEL;
-        let mut y = top + 1;
-        if let Some(prompt) = asked {
-            put(buf, left + 2, y, "you", LABEL, label);
-            let when = prompt.at.and_then(|at| SystemTime::now().duration_since(at).ok()).map(|d| format!("{} ago", short(d)));
-            let when_w = when.as_deref().map_or(0, |w| self::width(w) + GAP);
-            let text = prompt.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            put(buf, body_x, y, &text, body_w.saturating_sub(when_w), Style::new().fg(TEXT));
-            if let Some(when) = when {
-                let w = self::width(&when);
-                put(buf, right - w, y, &when, w, Style::new().fg(DIM));
-            }
-            y += 2;
-        }
-        let lines = &row.preview[row.preview.len() - preview_n..];
-        for (i, line) in lines.iter().enumerate() {
-            if asked.is_some() {
-                if i == 0 {
-                    put(buf, left + 2, y, "reply", LABEL, label);
-                }
-                put(buf, body_x, y, line, body_w, Style::new().fg(MUTED));
-            } else {
-                put(buf, left, y, "│", 1, Style::new().fg(DIM));
-                put(buf, left + 2, y, line, width - 2, Style::new().fg(MUTED));
-            }
-            y += 1;
-        }
+    let limits = view.snap.and_then(|s| s.limits.as_ref());
+    match view.tab {
+        Tab::Overview => overview(buf, &a, r, limits, view.range, view.utc_offset),
+        Tab::Sessions => sessions(buf, &a, r, view.range, view.scroll),
+        Tab::Cache => cache(buf, &a, r, view.range, view.scroll, view.utc_offset),
     }
 }
 
-fn header(buf: &mut Buffer, left: u16, right: u16, y: u16, view: &View) {
-    let mut x = put(buf, left, y, "tend", 4, Style::new().fg(TEXT).add_modifier(Modifier::BOLD));
-    if !view.loading {
-        let agents = view.rows.iter().filter(|r| r.is_agent).count();
-        let stats = format!(
-            "{} panes · {} windows · {} agents",
-            view.rows.len(),
-            view.windows,
-            agents
-        );
-        x = put(buf, x + 3, y, &stats, right.saturating_sub(x + 3), Style::new().fg(MUTED));
-    }
-
-    hints(buf, x, right, y, &[("j k", "move"), ("⏎", "jump"), ("s", "spend"), ("q", "close")]);
-}
-
-/// Key hints, right-aligned, if they fit after `x`.
-fn hints(buf: &mut Buffer, x: u16, right: u16, y: u16, keys: &[(&str, &str)]) {
-    let hint_w: u16 = keys.iter().map(|(k, a)| width(k) + 1 + width(a)).sum::<u16>() + 3 * (keys.len() as u16 - 1);
-    if right >= x + 4 + hint_w {
-        let mut hx = right - hint_w;
-        for (i, (k, a)) in keys.iter().enumerate() {
-            if i > 0 {
-                hx += 3;
-            }
-            hx = put(buf, hx, y, k, 8, Style::new().fg(TEXT));
-            hx = put(buf, hx + 1, y, a, 8, Style::new().fg(DIM));
-        }
-    }
-}
-
-struct Columns {
-    target: u16,
-    agent: u16,
-    place: u16,
-    branch: u16,
-    state: u16,
-    last: u16,
-}
-
-impl Columns {
-    fn fit(rows: &[Row], total: u16, now: Instant) -> Columns {
-        let widest = |f: &dyn Fn(&Row) -> u16, title: &str, cap: u16| {
-            rows.iter().map(f).max().unwrap_or(0).max(width(title)).min(cap)
-        };
-        let mut c = Columns {
-            target: widest(&|r| width(&r.target), "TARGET", 16),
-            agent: widest(&|r| width(&r.agent), "AGENT", 14),
-            place: widest(&|r| width(&r.place), "WHERE", 32),
-            branch: widest(&|r| width(&r.branch), "BRANCH", 26),
-            state: widest(&|r| width(&state_text(r, now).1) + 2, "STATE", 14),
-            last: 0,
-        };
-        // Give up width from the softer columns until the last line has room.
-        let fixed = |c: &Columns| c.target + c.agent + c.place + c.branch + c.state + GAP * 5;
-        let min_last = 16;
-        while fixed(&c) + min_last > total {
-            if c.place > 14 && c.place >= c.branch {
-                c.place -= 1;
-            } else if c.branch > 10 {
-                c.branch -= 1;
-            } else if c.branch > 0 {
-                c.branch = 0;
-            } else {
-                break;
-            }
-        }
-        c.last = total.saturating_sub(fixed(&c));
-        c
-    }
-
-    fn titles(&self, buf: &mut Buffer, left: u16, y: u16) {
-        let style = Style::new().fg(DIM);
-        let mut x = left;
-        for (title, w) in self.cells(["TARGET", "AGENT", "WHERE", "BRANCH", "STATE", "LAST LINE"]) {
-            put(buf, x, y, title, w, style);
-            x += w + GAP;
-        }
-    }
-
-    fn row(&self, buf: &mut Buffer, left: u16, y: u16, row: &Row, selected: bool, now: Instant) {
-        let text = if selected { TEXT } else { Color::Rgb(0xcf, 0xd9, 0xd2) };
-        let mut x = left;
-        let mut next = |w: u16| {
-            let at = x;
-            if w > 0 {
-                x += w + GAP;
-            }
-            at
-        };
-
-        let at = next(self.target);
-        put(buf, at, y, &row.target, self.target, Style::new().fg(text));
-
-        let at = next(self.agent);
-        let agent = if row.is_agent {
-            Style::new().fg(TEXT).add_modifier(Modifier::BOLD)
+fn header(buf: &mut Buffer, a: &Area, y: u16, view: &View) {
+    let mut x = put(buf, a.left, y, "tend", 4, Style::new().fg(TEXT).add_modifier(Modifier::BOLD));
+    x += 3;
+    for (tab, name) in TABS {
+        let style = if tab == view.tab {
+            Style::new().fg(MINT).add_modifier(Modifier::BOLD)
         } else {
-            Style::new().fg(MUTED)
+            Style::new().fg(DIM)
         };
-        put(buf, at, y, &row.agent, self.agent, agent);
-
-        let at = next(self.place);
-        put(buf, at, y, &row.place, self.place, Style::new().fg(text));
-
-        let at = next(self.branch);
-        if self.branch > 0 {
-            put(buf, at, y, &row.branch, self.branch, Style::new().fg(MUTED));
-        }
-
-        let at = next(self.state);
-        let (active, label) = state_text(row, now);
-        let dot = if active { MINT } else { AMBER };
-        put(buf, at, y, "●", 1, Style::new().fg(dot));
-        put(buf, at + 2, y, &label, self.state - 2, Style::new().fg(if active { MINT } else { text }));
-
-        let at = next(self.last);
-        put(buf, at, y, &row.last_line, self.last, Style::new().fg(MUTED));
+        x = put(buf, x, y, name, a.right().saturating_sub(x), style) + GAP;
     }
+    x = put(buf, x + 1, y, view.range.label(), a.right().saturating_sub(x + 1), Style::new().fg(MUTED));
+    let mut keys = vec![("tab", "view"), ("r", "range")];
+    if view.tab != Tab::Overview {
+        keys.push(("j k", "scroll"));
+    }
+    keys.extend([("u", "update"), ("q", "close")]);
+    hints(buf, x, a.right(), y, &keys);
+}
 
-    fn cells<'a>(&self, titles: [&'a str; 6]) -> impl Iterator<Item = (&'a str, u16)> {
-        let widths = [self.target, self.agent, self.place, self.branch, self.state, self.last];
-        titles.into_iter().zip(widths).filter(|(_, w)| *w > 0)
+/// When the numbers are from, or why they may be old.
+fn footer(buf: &mut Buffer, a: &Area, y: u16, view: &View) {
+    let Some(s) = view.snap else { return };
+    let ago = |t: u64| short(clock::now().saturating_sub(t));
+    let (text, color) = match (&s.status, s.fetched) {
+        (Status::Fetching { done, total }, _) if *total > 0 => (format!("fetching {done} of {total} events…"), MUTED),
+        (Status::Fetching { .. }, Some(t)) => (format!("updated {} ago · updating…", ago(t)), DIM),
+        (Status::Fetching { .. }, None) => ("updating…".to_string(), DIM),
+        (Status::Done, Some(t)) => (format!("updated {} ago from cursor.com", ago(t)), DIM),
+        (Status::Done, None) => (String::new(), DIM),
+        (Status::Failed(e), Some(t)) => (format!("{e} · showing data from {} ago", ago(t)), AMBER),
+        (Status::Failed(e), None) => (format!("{e} · showing the last saved data"), AMBER),
+    };
+    put(buf, a.left, y, &text, a.width, Style::new().fg(color));
+}
+
+fn panel_message(buf: &mut Buffer, a: &Area, y: u16, (msg, color): (&str, Color)) {
+    shade(buf, Rect::new(a.left - 1, y, a.width + 2, 2), 0.42, flow::FLOOR);
+    put(buf, a.left + 1, y + 1, msg, a.width - 1, Style::new().fg(color));
+}
+
+// ── overview ────────────────────────────────────────────────────────────────
+
+fn overview(buf: &mut Buffer, a: &Area, r: &Report, limits: Option<&Limits>, range: Range, utc_offset: i64) {
+    let mut top = a.top;
+    if let Some(l) = limits {
+        top = plan(buf, a, top, l, utc_offset) + 2;
+    }
+    top = totals(buf, a, top, r) + 2;
+
+    // The model table takes what the graphs leave, but at least a few rows.
+    let models_min = r.models.len().min(3) as u16 + 3;
+    let graph_h = GRAPH_H + 3;
+    let room = |top: u16| a.bottom.saturating_sub(top) + 1;
+    if room(top) >= graph_h + models_min && r.buckets.iter().any(|&c| c > 0.0) {
+        top = today_graph(buf, a, top, &r.buckets) + 2;
+    }
+    if room(top) >= graph_h + models_min && r.days.len() > 1 {
+        top = days_graph(buf, a, top, &r.days) + 2;
+    }
+    if room(top) >= 3 {
+        models(buf, a, top, r, range);
     }
 }
 
-/// Today's agent spend: totals in the header, then one row per conversation,
-/// most recent first.
-fn draw_spend(buf: &mut Buffer, left: u16, width: u16, area: Rect, view: &View) {
-    let right = left + width;
-    let y = area.y + 1;
-    let mut x = put(buf, left, y, "tend", 4, Style::new().fg(TEXT).add_modifier(Modifier::BOLD));
-    x = put(buf, x + 3, y, "spend", 5, Style::new().fg(MINT));
-    let spend = view.spend.filter(|s| s.error.is_none());
-    if let Some(s) = spend {
-        let stats = format!(
-            "{} today · {} last hour · {} last 10 min",
-            dollars(s.today),
-            dollars(s.last_hour),
-            dollars(s.last_10m)
-        );
-        x = put(buf, x + 3, y, &stats, right.saturating_sub(x + 3), Style::new().fg(MUTED));
-        if s.unpriced > 0 {
-            let note = format!("{} unpriced", s.unpriced);
-            x = put(buf, x + 3, y, &note, right.saturating_sub(x + 3), Style::new().fg(AMBER));
-        }
-    }
-    hints(buf, x, right, y, &[("s", "panes"), ("q", "close")]);
+/// The billing cycle and how much of the plan it has used. Returns the last row.
+fn plan(buf: &mut Buffer, a: &Area, top: u16, l: &Limits, utc_offset: i64) -> u16 {
+    shade(buf, Rect::new(a.left - 1, top, a.width + 2, 5), 0.42, flow::FLOOR);
+    let now = clock::now();
+    let title = format!(
+        "billing cycle  {} – {} · resets in {}",
+        clock::date(l.cycle_start, utc_offset),
+        clock::date(l.cycle_end, utc_offset),
+        short(l.cycle_end.saturating_sub(now))
+    );
+    put(buf, a.left, top, &title, a.width, Style::new().fg(MUTED));
 
-    // Graphs above the table, as height allows: today first, then past days.
-    let mut top = area.y + 3;
-    if let Some(s) = spend {
-        if area.height >= 20 && !s.buckets.is_empty() {
-            top = today_graph(buf, left, width, top, &s.buckets) + 2;
-        }
-        if area.height >= 28 && s.days.len() > 1 {
-            top = days_graph(buf, left, width, top, &s.days) + 2;
-        }
+    const LABEL: u16 = 14;
+    let bar_w = (a.width.saturating_sub(LABEL + 14)).min(40);
+    for (i, (label, pct)) in [("named models", l.api_percent), ("all models", l.total_percent)].into_iter().enumerate() {
+        let y = top + 1 + i as u16;
+        put(buf, a.left, y, label, LABEL, Style::new().fg(SOFT));
+        let x = bar(buf, a.left + LABEL, y, bar_w, pct / 100.0);
+        put(buf, x + GAP, y, &format!("{} used", percent(pct / 100.0)), 12, Style::new().fg(TEXT));
     }
-    let sessions = spend.map(|s| s.sessions.as_slice()).unwrap_or(&[]);
-    let room = (area.y + area.height).saturating_sub(top + 2) as usize;
-    let n = sessions.len().min(room).max(1);
-    shade(buf, Rect::new(left - 1, top, width + 2, n as u16 + 1), 0.42, flow::FLOOR);
 
-    let msg = match view.spend {
-        None => Some(("reading the spend log…", MUTED)),
-        Some(s) => match &s.error {
-            Some(e) => Some((e.as_str(), AMBER)),
-            None if s.sessions.is_empty() => Some(("no agent turns logged today", MUTED)),
-            None => None,
-        },
-    };
-    if let Some((msg, color)) = msg {
-        put(buf, left + 1, top + 1, msg, width - 1, Style::new().fg(color));
+    let y = top + 3;
+    put(buf, a.left, y, "on-demand", LABEL, Style::new().fg(SOFT));
+    let mut text = format!("you {}", of(l.on_demand_cents, l.on_demand_limit));
+    text += &format!(" · team {}", of(l.team_on_demand_cents, l.team_on_demand_limit));
+    put(buf, a.left + LABEL, y, &text, a.width - LABEL, Style::new().fg(MUTED));
+    y
+}
+
+/// `$1.05`, or `$1.05 of $5,000.00`.
+fn of(cents: f64, limit: Option<f64>) -> String {
+    match limit {
+        Some(l) => format!("{} of {}", dollars(cents / 100.0), dollars(l / 100.0)),
+        None => dollars(cents / 100.0),
+    }
+}
+
+fn totals(buf: &mut Buffer, a: &Area, y: u16, r: &Report) -> u16 {
+    let mut cells = vec![("today", r.today), ("last 24h", r.last_24h), ("last 7 days", r.week)];
+    if let Some(c) = r.cycle {
+        cells.push(("this cycle", c));
+    }
+    let mut x = a.left;
+    for (label, cost) in cells {
+        x = put(buf, x, y, label, a.right().saturating_sub(x), Style::new().fg(MUTED)) + 1;
+        x = put(buf, x, y, &dollars(cost), a.right().saturating_sub(x), Style::new().fg(TEXT).add_modifier(Modifier::BOLD));
+        x += 4;
+    }
+    y
+}
+
+fn models(buf: &mut Buffer, a: &Area, top: u16, r: &Report, range: Range) {
+    let room = (a.bottom.saturating_sub(top + 1)) as usize;
+    let n = r.models.len().min(room).max(1);
+    shade(buf, Rect::new(a.left - 1, top, a.width + 2, n as u16 + 2), 0.42, flow::FLOOR);
+    let title = format!("by model · {} · {} turns · {}", range.label(), r.turns, dollars(r.cost));
+    put(buf, a.left, top, &title, a.width, Style::new().fg(MUTED));
+    if r.models.is_empty() {
+        put(buf, a.left + 1, top + 1, "no turns in this range", a.width - 1, Style::new().fg(MUTED));
+        return;
+    }
+    const NUMS: [(&str, u16); 5] = [("TURNS", 6), ("HIT", 6), ("OUT", 6), ("COST", 10), ("SHARE", 12)];
+    let nums_w: u16 = NUMS.iter().map(|(_, w)| w + GAP).sum();
+    let model_w = r.models.iter().map(|m| width(&m.model)).max().unwrap_or(0).max(5).min(a.width.saturating_sub(nums_w));
+    let cols = Columns::new(&[("MODEL", model_w)], &NUMS);
+    cols.titles(buf, a.left, top + 1);
+    for (i, m) in r.models.iter().take(n).enumerate() {
+        let y = top + 2 + i as u16;
+        let share = if r.cost > 0.0 { m.cost / r.cost } else { 0.0 };
+        let x = cols.text(buf, a.left, y, &[(&m.model, Style::new().fg(SOFT))]);
+        let x = cols.numbers(buf, x, y, &[
+            (m.turns.to_string(), Style::new().fg(MUTED)),
+            (report::hit_rate(&m.tokens).map(percent).unwrap_or_default(), Style::new().fg(MUTED)),
+            (tokens(m.tokens.output), Style::new().fg(MUTED)),
+            (dollars(m.cost), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
+        ]);
+        bar(buf, x, y, 12, share);
+    }
+}
+
+// ── sessions ────────────────────────────────────────────────────────────────
+
+fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut usize) {
+    let top = a.top;
+    let room = (a.bottom.saturating_sub(top + 1)) as usize;
+    *scroll = (*scroll).min(r.sessions.len().saturating_sub(room));
+    let n = r.sessions.len().saturating_sub(*scroll).min(room).max(1);
+    shade(buf, Rect::new(a.left - 1, top, a.width + 2, n as u16 + 2), 0.42, flow::FLOOR);
+    let mut title = format!("{} chats · {} · most expensive first", r.sessions.len(), range.label());
+    if r.sessions.len() > room {
+        title += &format!(" · {}–{}", *scroll + 1, *scroll + n);
+    }
+    put(buf, a.left, top, &title, a.width, Style::new().fg(MUTED));
+    if r.sessions.is_empty() {
+        put(buf, a.left + 1, top + 1, "no turns in this range", a.width - 1, Style::new().fg(MUTED));
         return;
     }
 
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let cols = SpendColumns::fit(sessions, width);
-    cols.titles(buf, left, top);
-    for (i, s) in sessions.iter().take(room).enumerate() {
-        cols.row(buf, left, top + 1 + i as u16, s, now);
+    const NUMS: [(&str, u16); 6] = [("TURNS", 5), ("SUBS", 4), ("HIT", 6), ("MISS", 4), ("COST", 9), ("LAST", 4)];
+    let nums_w: u16 = NUMS.iter().map(|(_, w)| w + GAP).sum();
+    // A column with nothing in it is left out.
+    let widest = |f: &dyn Fn(&report::SessionRow) -> u16, title: &str, cap: u16| match r.sessions.iter().map(f).max() {
+        Some(0) | None => 0,
+        Some(w) => w.max(width(title)).min(cap),
+    };
+    let mut chat = widest(&|s| width(&s.title), "CHAT", 40);
+    let mut place = widest(&|s| width(&s.place), "WHERE", 30);
+    let mut branch = widest(&|s| width(&s.branch), "BRANCH", 24);
+    let mut model = widest(&|s| width(&s.model), "MODEL", 24);
+    // Give up width from the softer columns until everything fits.
+    let fits = |c: u16, p: u16, b: u16, m: u16| c + p + b + m + GAP * 3 + nums_w <= a.width;
+    while !fits(chat, place, branch, model) {
+        if branch > 10 {
+            branch -= 1;
+        } else if model > 12 {
+            model -= 1;
+        } else if place > 14 {
+            place -= 1;
+        } else if chat > 16 {
+            chat -= 1;
+        } else if branch > 0 {
+            branch = 0;
+        } else {
+            break;
+        }
+    }
+    // Leftover width goes to the chat title.
+    let used = chat + place + branch + model + GAP * 3 + nums_w;
+    chat += a.width.saturating_sub(used).min(widest(&|s| width(&s.title), "CHAT", 80).saturating_sub(chat));
+    let cols = Columns::new(&[("CHAT", chat), ("WHERE", place), ("BRANCH", branch), ("MODEL", model)], &NUMS);
+    cols.titles(buf, a.left, top + 1);
+
+    let now = clock::now();
+    for (i, s) in r.sessions.iter().skip(*scroll).take(n).enumerate() {
+        let y = top + 2 + i as u16;
+        let x = cols.text(buf, a.left, y, &[
+            (&s.title, Style::new().fg(TEXT)),
+            (&s.place, Style::new().fg(SOFT)),
+            (&s.branch, Style::new().fg(MUTED)),
+            (&s.model, Style::new().fg(MUTED)),
+        ]);
+        let dash = |n: usize| if n == 0 { "·".to_string() } else { n.to_string() };
+        cols.numbers(buf, x, y, &[
+            (s.turns.to_string(), Style::new().fg(MUTED)),
+            (dash(s.subagents), Style::new().fg(MUTED)),
+            (report::hit_rate(&s.tokens).map(percent).unwrap_or_default(), Style::new().fg(MUTED)),
+            (dash(s.misses), Style::new().fg(if s.misses > 0 { AMBER } else { MUTED })),
+            (dollars(s.cost), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
+            (short(now.saturating_sub(s.last)), Style::new().fg(DIM)),
+        ]);
     }
 }
+
+// ── cache ───────────────────────────────────────────────────────────────────
+
+fn cache(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut usize, utc_offset: i64) {
+    let c = &r.cache;
+    let top = a.top;
+    shade(buf, Rect::new(a.left - 1, top, a.width + 2, 4), 0.42, flow::FLOOR);
+    put(buf, a.left, top, &format!("prompt cache · {}", range.label()), a.width, Style::new().fg(MUTED));
+
+    const LABEL: u16 = 10;
+    let rows: [(&str, String); 3] = [
+        (
+            "hit rate",
+            match report::hit_rate(&c.tokens) {
+                Some(h) => format!(
+                    "{} of input tokens read from cache · {} of {}",
+                    percent(h),
+                    tokens(c.tokens.cache_read),
+                    tokens(c.tokens.all_input())
+                ),
+                None => "no input in this range".into(),
+            },
+        ),
+        (
+            "misses",
+            format!(
+                "{} · {} tokens written to the cache again · about {} more than reading them",
+                c.misses.len(),
+                tokens(c.recached),
+                dollars(c.extra)
+            ),
+        ),
+        ("causes", causes(&c.misses)),
+    ];
+    for (i, (label, text)) in rows.iter().enumerate() {
+        let y = top + 1 + i as u16;
+        put(buf, a.left, y, label, LABEL, Style::new().fg(SOFT));
+        put(buf, a.left + LABEL, y, text, a.width - LABEL, Style::new().fg(if i == 0 { TEXT } else { MUTED }));
+    }
+
+    let top = top + 5;
+    let room = (a.bottom.saturating_sub(top + 1)) as usize;
+    if room == 0 {
+        return;
+    }
+    *scroll = (*scroll).min(c.misses.len().saturating_sub(room));
+    let n = c.misses.len().saturating_sub(*scroll).min(room).max(1);
+    shade(buf, Rect::new(a.left - 1, top, a.width + 2, n as u16 + 2), 0.42, flow::FLOOR);
+    let mut title = format!("misses, most recent first · a turn {} after the last one rewrites the cache", short(report::CACHE_TTL));
+    if c.misses.len() > room {
+        title = format!("misses {}–{} of {}, most recent first", *scroll + 1, *scroll + n, c.misses.len());
+    }
+    put(buf, a.left, top, &title, a.width, Style::new().fg(MUTED));
+    if c.misses.is_empty() {
+        put(buf, a.left + 1, top + 1, "no misses in this range", a.width - 1, Style::new().fg(MUTED));
+        return;
+    }
+
+    const NUMS: [(&str, u16); 2] = [("WRITTEN", 8), ("EXTRA", 8)];
+    let nums_w: u16 = NUMS.iter().map(|(_, w)| w + GAP).sum();
+    let model = c.misses.iter().map(|m| width(&m.model)).max().unwrap_or(0).clamp(5, 24);
+    let cause_w = 28;
+    let when_w = 12;
+    let chat = a.width.saturating_sub(when_w + model + nums_w + cause_w + GAP * 3).clamp(10, 40);
+    let cols = Columns::new(&[("WHEN", when_w), ("CHAT", chat), ("MODEL", model)], &NUMS);
+    cols.titles(buf, a.left, top + 1);
+    let cause_x = a.left + when_w + chat + model + nums_w + GAP * 3;
+    put(buf, cause_x, top + 1, "CAUSE", cause_w, Style::new().fg(DIM));
+
+    let today = clock::local_day(clock::now(), utc_offset);
+    for (i, m) in c.misses.iter().skip(*scroll).take(n).enumerate() {
+        let y = top + 2 + i as u16;
+        let when = if clock::local_day(m.t, utc_offset) == today {
+            clock::time_of_day(m.t, utc_offset)
+        } else {
+            format!("{} {}", clock::date(m.t, utc_offset), clock::time_of_day(m.t, utc_offset))
+        };
+        let x = cols.text(buf, a.left, y, &[
+            (&when, Style::new().fg(MUTED)),
+            (&m.title, Style::new().fg(TEXT)),
+            (&m.model, Style::new().fg(MUTED)),
+        ]);
+        cols.numbers(buf, x, y, &[
+            (tokens(m.tokens), Style::new().fg(SOFT)),
+            (m.extra.map(dollars).unwrap_or_default(), Style::new().fg(TEXT)),
+        ]);
+        let cause = match &m.cause {
+            Cause::Idle(secs) => format!("idle {}", short(*secs)),
+            Cause::Switch(from) => format!("switched from {from}"),
+        };
+        put(buf, cause_x, y, &cause, a.right().saturating_sub(cause_x), Style::new().fg(AMBER));
+    }
+}
+
+/// `idle 5m–1h 80 · idle over 1h 30 · model switch 10`
+fn causes(misses: &[report::Miss]) -> String {
+    let mut counts = [0usize; 3];
+    for m in misses {
+        counts[match m.cause {
+            Cause::Idle(s) if s < 3600 => 0,
+            Cause::Idle(_) => 1,
+            Cause::Switch(_) => 2,
+        }] += 1;
+    }
+    let labels = ["idle 5m–1h", "idle over 1h", "model switch"];
+    let parts: Vec<String> = labels.iter().zip(counts).filter(|(_, n)| *n > 0).map(|(l, n)| format!("{l} {n}")).collect();
+    if parts.is_empty() { "none".into() } else { parts.join(" · ") }
+}
+
+// ── graphs ──────────────────────────────────────────────────────────────────
 
 const GRAPH_H: u16 = 4;
 const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const EIGHTHS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 
 /// Today's cost by time of day, midnight to midnight, with the hours under it.
 /// Returns the row of the hour labels.
-fn today_graph(buf: &mut Buffer, left: u16, width: u16, top: u16, buckets: &[f64]) -> u16 {
+fn today_graph(buf: &mut Buffer, a: &Area, top: u16, buckets: &[f64]) -> u16 {
     // Widen the buckets until the whole day fits.
-    let per = [1, 2, 3, 6].into_iter().find(|k| (buckets.len() / k) as u16 <= width).unwrap_or(6);
+    let per = [1, 2, 3, 6].into_iter().find(|k| (buckets.len() / k) as u16 <= a.width).unwrap_or(6);
     let values: Vec<f64> = buckets.chunks(per).map(|c| c.iter().sum()).collect();
-    let mins = per as u64 * spend::BUCKET_SECS / 60;
+    let mins = per as u64 * report::BUCKET_SECS / 60;
     let unit = if mins == 60 { "hour".to_string() } else { format!("{mins} min") };
     let peak = peak(&values, |i| {
         let m = i as u64 * mins;
         format!("at {:02}:{:02}", m / 60, m % 60)
     });
-    let axis = graph(buf, left, width, top, &format!("today · $ per {unit}"), peak, &values, 1, 1);
+    let axis = graph(buf, a, top, &format!("today · $ per {unit}"), peak, &values, 1, 1);
     for hour in (0..24u64).step_by(3) {
-        let x = left + (hour * 60 / mins) as u16;
+        let x = a.left + (hour * 60 / mins) as u16;
         put(buf, x, axis, &format!("{hour:02}"), 2, Style::new().fg(DIM));
     }
     axis
 }
 
 /// One bar per day, oldest on the left. Returns the row of the date labels.
-fn days_graph(buf: &mut Buffer, left: u16, width: u16, top: u16, days: &[DayCost]) -> u16 {
+fn days_graph(buf: &mut Buffer, a: &Area, top: u16, days: &[DayCost]) -> u16 {
     // At least one column of gap between bars, and at most three of bar.
-    let n = days.len().min((width / 2) as usize);
-    let step = (width / n as u16).clamp(2, 4);
+    let n = days.len().min((a.width / 2) as usize);
+    let step = (a.width / n as u16).clamp(2, 4);
     let shown = &days[days.len() - n..];
     let values: Vec<f64> = shown.iter().map(|d| d.cost).collect();
-    let peak = peak(&values, |i| format!("on {}", date(&shown[i])));
-    let axis = graph(buf, left, width, top, &format!("last {n} days · $ per day"), peak, &values, step, step - 1);
-    let first = date(&shown[0]);
-    let after = put(buf, left, axis, &first, width, Style::new().fg(DIM));
+    let peak = peak(&values, |i| format!("on {}", shown[i].label));
+    let axis = graph(buf, a, top, &format!("last {n} days · $ per day"), peak, &values, step, step - 1);
+    let after = put(buf, a.left, axis, &shown[0].label, a.width, Style::new().fg(DIM));
     let today = "today";
-    let x = (left + n as u16 * step - 1).saturating_sub(self::width(today));
+    let x = (a.left + n as u16 * step - 1).saturating_sub(width(today));
     if x > after + 1 {
-        put(buf, x, axis, today, self::width(today), Style::new().fg(DIM));
+        put(buf, x, axis, today, width(today), Style::new().fg(DIM));
     }
     axis
 }
@@ -366,24 +471,14 @@ fn days_graph(buf: &mut Buffer, left: u16, width: u16, top: u16, days: &[DayCost
 /// `step` columns. Bars are eighth blocks, so each row gives eight steps, and
 /// any cost above zero shows at least one.
 #[allow(clippy::too_many_arguments)]
-fn graph(
-    buf: &mut Buffer,
-    left: u16,
-    width: u16,
-    top: u16,
-    title: &str,
-    peak: Option<String>,
-    values: &[f64],
-    step: u16,
-    bar: u16,
-) -> u16 {
+fn graph(buf: &mut Buffer, a: &Area, top: u16, title: &str, peak: Option<String>, values: &[f64], step: u16, bar: u16) -> u16 {
     let axis = top + 1 + GRAPH_H;
-    shade(buf, Rect::new(left - 1, top, width + 2, GRAPH_H + 2), 0.42, flow::FLOOR);
-    let x = put(buf, left, top, title, width, Style::new().fg(MUTED));
+    shade(buf, Rect::new(a.left - 1, top, a.width + 2, GRAPH_H + 2), 0.42, flow::FLOOR);
+    let x = put(buf, a.left, top, title, a.width, Style::new().fg(MUTED));
     if let Some(p) = peak {
-        let w = self::width(&p);
-        if left + width >= x + GAP + w {
-            put(buf, left + width - w, top, &p, w, Style::new().fg(TEXT));
+        let w = width(&p);
+        if a.right() >= x + GAP + w {
+            put(buf, a.right() - w, top, &p, w, Style::new().fg(TEXT));
         }
     }
     let max = values.iter().copied().fold(0.0, f64::max);
@@ -392,8 +487,8 @@ fn graph(
     }
     let bottom = top + GRAPH_H;
     for (i, v) in values.iter().enumerate() {
-        let x = left + i as u16 * step;
-        if x >= left + width {
+        let x = a.left + i as u16 * step;
+        if x >= a.right() {
             break;
         }
         if *v <= 0.0 {
@@ -418,119 +513,126 @@ fn peak(values: &[f64], at: impl Fn(usize) -> String) -> Option<String> {
     (*v > 0.0).then(|| format!("peak {} {}", dollars(*v), at(i)))
 }
 
-/// `Nov 5`
-fn date(d: &DayCost) -> String {
-    format!("{} {}", MONTHS[(d.month - 1).clamp(0, 11) as usize], d.day)
+/// A horizontal bar `w` columns wide, filled to `frac` in eighths of a column
+/// on a dim track. Anything above zero shows at least an eighth. Returns the x
+/// after it.
+fn bar(buf: &mut Buffer, x: u16, y: u16, w: u16, frac: f64) -> u16 {
+    let eighths = (frac.clamp(0.0, 1.0) * f64::from(w) * 8.0).round() as u16;
+    let eighths = if frac > 0.0 { eighths.max(1) } else { 0 };
+    let full = eighths / 8;
+    put(buf, x, y, &"░".repeat(w as usize), w, Style::new().fg(DIM));
+    put(buf, x, y, &"█".repeat(full as usize), w, Style::new().fg(MINT));
+    if full < w {
+        put(buf, x + full, y, EIGHTHS[(eighths % 8) as usize], 1, Style::new().fg(MINT));
+    }
+    x + w
 }
 
-struct SpendColumns {
-    place: u16,
-    branch: u16,
-    model: u16,
+// ── tables ──────────────────────────────────────────────────────────────────
+
+/// Text columns, left-aligned, then number columns, right-aligned. A text
+/// column of width 0 is left out.
+struct Columns<'a> {
+    text: Vec<(&'a str, u16)>,
+    nums: &'a [(&'a str, u16)],
 }
 
-/// Width of each number column: cache read, cache write, output, cost, last.
-const NUMBERS: [(&str, u16); 5] = [("READ", 6), ("WRITE", 6), ("OUT", 6), ("COST", 9), ("LAST", 4)];
-
-impl SpendColumns {
-    fn fit(sessions: &[Session], total: u16) -> SpendColumns {
-        let widest = |f: &dyn Fn(&Session) -> u16, title: &str, cap: u16| {
-            sessions.iter().map(f).max().unwrap_or(0).max(width(title)).min(cap)
-        };
-        let mut c = SpendColumns {
-            place: widest(&|s| width(&s.place), "WHERE", 32),
-            branch: widest(&|s| width(&s.branch), "BRANCH", 26),
-            model: widest(&|s| width(&s.model), "MODEL", 28),
-        };
-        let numbers: u16 = NUMBERS.iter().map(|(_, w)| w + GAP).sum();
-        while c.place + c.branch + c.model + GAP * 3 + numbers > total {
-            if c.branch > 10 {
-                c.branch -= 1;
-            } else if c.branch > 0 {
-                c.branch = 0;
-            } else if c.place > 14 && c.place >= c.model {
-                c.place -= 1;
-            } else if c.model > 12 {
-                c.model -= 1;
-            } else {
-                break;
-            }
-        }
-        c
+impl<'a> Columns<'a> {
+    fn new(text: &[(&'a str, u16)], nums: &'a [(&'a str, u16)]) -> Columns<'a> {
+        Columns { text: text.to_vec(), nums }
     }
 
     fn titles(&self, buf: &mut Buffer, left: u16, y: u16) {
         let style = Style::new().fg(DIM);
         let mut x = left;
-        for (title, w) in [("WHERE", self.place), ("BRANCH", self.branch), ("MODEL", self.model)] {
-            if w > 0 {
-                put(buf, x, y, title, w, style);
-                x += w + GAP;
-            }
+        for &(title, w) in self.text.iter().filter(|(_, w)| *w > 0) {
+            put(buf, x, y, title, w, style);
+            x += w + GAP;
         }
-        for (title, w) in NUMBERS {
-            put(buf, x + w - self::width(title), y, title, w, style);
+        for &(title, w) in self.nums {
+            put(buf, x + w.saturating_sub(width(title)), y, title, w, style);
             x += w + GAP;
         }
     }
 
-    fn row(&self, buf: &mut Buffer, left: u16, y: u16, s: &Session, now: u64) {
-        let text = Style::new().fg(Color::Rgb(0xcf, 0xd9, 0xd2));
+    /// Returns the x of the first number column.
+    fn text(&self, buf: &mut Buffer, left: u16, y: u16, values: &[(&str, Style)]) -> u16 {
         let mut x = left;
-        for (value, w, style) in [
-            (&s.place, self.place, text),
-            (&s.branch, self.branch, Style::new().fg(MUTED)),
-            (&s.model, self.model, Style::new().fg(MUTED)),
-        ] {
+        for (&(_, w), &(value, style)) in self.text.iter().zip(values) {
             if w > 0 {
                 put(buf, x, y, value, w, style);
                 x += w + GAP;
             }
         }
-        // `≥` when some turns couldn't be priced, `~` when a rate was borrowed
-        // from another effort level of the same model.
-        let mark = if s.partial { "≥" } else if s.estimated { "~" } else { "" };
-        let cost_style = if s.partial { Style::new().fg(AMBER) } else { Style::new().fg(TEXT).add_modifier(Modifier::BOLD) };
-        let cells = [
-            (tokens(s.cache_read), Style::new().fg(MUTED)),
-            (tokens(s.cache_write), Style::new().fg(MUTED)),
-            (tokens(s.output), Style::new().fg(MUTED)),
-            (format!("{mark}{}", dollars(s.cost)), cost_style),
-            (short(Duration::from_secs(now.saturating_sub(s.last))), Style::new().fg(DIM)),
-        ];
-        for ((value, style), (_, w)) in cells.into_iter().zip(NUMBERS) {
-            let vw = self::width(&value).min(w);
-            put(buf, x + w - vw, y, &value, w, style);
+        x
+    }
+
+    /// Returns the x after the last number written.
+    fn numbers(&self, buf: &mut Buffer, mut x: u16, y: u16, values: &[(String, Style)]) -> u16 {
+        for ((value, style), &(_, w)) in values.iter().zip(self.nums) {
+            let vw = width(value).min(w);
+            put(buf, x + w - vw, y, value, w, *style);
             x += w + GAP;
+        }
+        x
+    }
+}
+
+/// Key hints, right-aligned, if they fit after `x`.
+fn hints(buf: &mut Buffer, x: u16, right: u16, y: u16, keys: &[(&str, &str)]) {
+    let hint_w: u16 = keys.iter().map(|(k, a)| width(k) + 1 + width(a)).sum::<u16>() + 3 * (keys.len() as u16 - 1);
+    if right >= x + 4 + hint_w {
+        let mut hx = right - hint_w;
+        for (i, (k, a)) in keys.iter().enumerate() {
+            if i > 0 {
+                hx += 3;
+            }
+            hx = put(buf, hx, y, k, 8, Style::new().fg(TEXT));
+            hx = put(buf, hx + 1, y, a, 8, Style::new().fg(DIM));
         }
     }
 }
 
+// ── text ────────────────────────────────────────────────────────────────────
+
+/// `$0.42`, `$1,234.56`
 fn dollars(d: f64) -> String {
-    format!("${d:.2}")
+    let cents = (d * 100.0).round() as i64;
+    let whole = (cents.abs() / 100).to_string();
+    let mut grouped = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    let sign = if cents < 0 { "-" } else { "" };
+    format!("{sign}${grouped}.{:02}", cents.abs() % 100)
 }
 
-/// 950, 12k, 2.6M
+/// `94%`, `0.5%`, and `<0.1%` for anything above zero that would round to it.
+fn percent(frac: f64) -> String {
+    let p = frac * 100.0;
+    match p {
+        p if p <= 0.0 => "0%".into(),
+        p if p < 0.1 => "<0.1%".into(),
+        p if p < 10.0 => format!("{p:.1}%"),
+        p => format!("{p:.0}%"),
+    }
+}
+
+/// 950, 12k, 2.6M, 1.3B
 fn tokens(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
         1_000..1_000_000 => format!("{}k", n / 1_000),
-        _ => format!("{:.1}M", n as f64 / 1e6),
+        1_000_000..1_000_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}B", n as f64 / 1e9),
     }
 }
 
-fn state_text(row: &Row, now: Instant) -> (bool, String) {
-    match row.quiet_for(now) {
-        None => (true, "active".into()),
-        Some(d) => {
-            let approx = if row.estimated { "~" } else { "" };
-            (false, format!("quiet {approx}{}", short(d)))
-        }
-    }
-}
-
-fn short(d: Duration) -> String {
-    let s = d.as_secs();
+/// Seconds as `42s`, `5m`, `3h`, `2d`.
+fn short(s: u64) -> String {
     match s {
         0..60 => format!("{s}s"),
         60..3600 => format!("{}m", s / 60),
@@ -540,7 +642,7 @@ fn short(d: Duration) -> String {
 }
 
 /// Darken or tint a region, keeping the field's texture underneath.
-fn shade(buf: &mut Buffer, area: Rect, k: f32, toward: Rgb) {
+fn shade(buf: &mut Buffer, area: Rect, k: f32, toward: flow::Rgb) {
     let area = area.intersection(buf.area);
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
@@ -556,7 +658,7 @@ fn shade(buf: &mut Buffer, area: Rect, k: f32, toward: Rgb) {
 /// Write `s` in at most `max` columns, ending in `…` when cut. Returns the x
 /// after the last column written. The cell background is left as the field.
 fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, style: Style) -> u16 {
-    if max == 0 || x >= buf.area.right() {
+    if max == 0 || x >= buf.area.right() || y >= buf.area.bottom() {
         return x;
     }
     let max = max.min(buf.area.right() - x);
@@ -569,4 +671,21 @@ fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, style: Style) -> u16
 
 fn width(s: &str) -> u16 {
     Span::raw(s).width() as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats() {
+        assert_eq!(dollars(0.0), "$0.00");
+        assert_eq!(dollars(1234.567), "$1,234.57");
+        assert_eq!(dollars(1_000_000.0), "$1,000,000.00");
+        assert_eq!(percent(0.943), "94%");
+        assert_eq!(percent(0.00525), "0.5%");
+        assert_eq!(percent(0.0000084), "<0.1%");
+        assert_eq!(tokens(1_300_000_000), "1.3B");
+        assert_eq!(short(25 * 60), "25m");
+    }
 }
