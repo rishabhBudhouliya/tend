@@ -675,7 +675,7 @@ fn hints(buf: &mut Buffer, x: u16, right: u16, y: u16, keys: &[(&str, &str)]) {
 // ── text ────────────────────────────────────────────────────────────────────
 
 /// `$0.42`, `$1,234.56`
-fn dollars(d: f64) -> String {
+pub(crate) fn dollars(d: f64) -> String {
     let cents = (d * 100.0).round() as i64;
     let whole = (cents.abs() / 100).to_string();
     let mut grouped = String::new();
@@ -716,7 +716,7 @@ fn tokens(n: u64) -> String {
 }
 
 /// Seconds as `42s`, `5m`, `3h`, `2d`.
-fn short(s: u64) -> String {
+pub(crate) fn short(s: u64) -> String {
     match s {
         0..60 => format!("{s}s"),
         60..3600 => format!("{}m", s / 60),

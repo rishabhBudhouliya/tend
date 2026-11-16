@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
@@ -26,6 +27,10 @@ pub struct Chats {
     pub chats: HashMap<String, Chat>,
     /// Subagent conversation to the conversation that started it.
     pub parents: HashMap<String, String>,
+    /// A chat's own transcript's last-modified time, in Unix seconds.
+    /// Cursor writes to it live, so this can be later than the chat's
+    /// latest known event.
+    pub mtimes: HashMap<String, u64>,
 }
 
 impl Chats {
@@ -46,6 +51,9 @@ impl Chats {
         }
         for parent in children(&cursor.join("projects")).flat_map(|p| children(&p.join("agent-transcripts"))) {
             let Some(parent_id) = parent.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+            if let Some(t) = mtime_secs(&parent.join(format!("{parent_id}.jsonl"))) {
+                out.mtimes.insert(parent_id.clone(), t);
+            }
             for sub in children(&parent.join("subagents")) {
                 if let Some(id) = sub.file_stem() {
                     out.parents.insert(id.to_string_lossy().into_owned(), parent_id.clone());
@@ -69,6 +77,12 @@ impl Chats {
 
 fn children(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+}
+
+/// A file's last-modified time, in Unix seconds. One `stat`, so cheap to
+/// call for every chat `scan` already visits.
+fn mtime_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
 fn place_and_branch(path: &Path) -> (String, String) {
@@ -97,4 +111,20 @@ fn short_path(path: &Path) -> String {
         return full;
     }
     format!("{}/…/{}", parts[0], parts[parts.len() - 2..].join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mtime_secs_reads_a_real_file() {
+        let path = std::env::temp_dir().join(format!("tend-chats-test-{}", std::process::id()));
+        fs::write(&path, "x").unwrap();
+        let t = mtime_secs(&path).unwrap();
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert!(t <= now && now - t < 5, "just-written file should be ~now, got {t} vs {now}");
+        assert_eq!(mtime_secs(&path.join("missing")), None);
+        fs::remove_file(&path).unwrap();
+    }
 }
