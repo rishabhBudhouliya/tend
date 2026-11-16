@@ -26,6 +26,18 @@ Drop `-B` to keep tmux's popup border. `tend` also runs fine outside tmux.
 - `u` fetches now instead of waiting for the next minute.
 - `q`, Esc or Ctrl-C close the popup.
 
+## Status line
+
+`tend status` prints one line for tmux's status bar — the chat going cold soonest, if any chat is both warm and worth at least 50 cents to resume — and exits. It does no fetching of its own. Add it to `~/.tmux.conf`, keeping whatever your `status-right` already shows after it:
+
+```
+set -g status-interval 15
+set -g status-right-length 100
+set -g status-right '#(tend status)  %H:%M'
+```
+
+Prices come from the last fetch tend made, so they're only as fresh as that: open the popup or press `u` in it to refresh. Warmth doesn't depend on a fetch at all — it comes from the chat transcripts, which Cursor writes to live.
+
 ## What it shows
 
 **Overview.** The billing cycle and how much of the plan's included usage it has used, for named models and for all models with Auto, as Cursor reports it. On-demand spend, yours and the team's against its limit. Then the spend today, in the last 24 hours, the last 7 days and this cycle, and as height allows:
@@ -39,7 +51,7 @@ Drop `-B` to keep tmux's popup border. `tend` also runs fine outside tmux.
 - **window**: its current context size, estimated. Cursor reports tokens per turn, summed over every model call inside it, not the size of the context, and every call rereads the whole context. On Claude models a turn's uncached input is two tokens a call and two more, so it counts the calls, and the last turn's total input over its calls is the window; on Cursor's events, consecutive turns' estimates agree within 3% at the median. Other models don't count their calls, so the smallest total input among the chat's last three turns stands in, which is too high when all three made several calls.
 - **per call**: window × the model's cache-read rate, what one more tool call would cost just to reread it.
 - **resume**: window × the model's cache-write rate, what the next turn would cost to write it all again once the cache has gone cold.
-- **warm**: time left on the cache since the chat's own last turn, or `cold` once it's gone — which expensive, idle chat is worth returning to before it gets pricier.
+- **warm**: time left on the cache since the chat's own last turn, or `cold` once it's gone — which expensive, idle chat is worth returning to before it gets pricier. The chat's own transcript file is written to live, so its mtime stands in whenever it's later than the chat's last known event, which can lag the actual end of a turn.
 - **reads**, if the popup is wide enough: the chat's cache-read spend in the range.
 - **last**: how long ago its last turn was.
 

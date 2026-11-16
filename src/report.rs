@@ -101,9 +101,11 @@ pub struct SessionRow {
     pub misses: usize,
     /// Unix seconds of the last turn, the chat's own or a subagent's.
     pub last: u64,
-    /// Unix seconds of the chat's own last turn. A subagent may run after
-    /// it, but reads a context of its own, so it says nothing about this
-    /// one going cold.
+    /// Unix seconds of the chat's own last turn, or its transcript's
+    /// mtime if that's later (an event's own timestamp can lag the end of
+    /// a turn, so the live transcript can call a chat warm when the event
+    /// alone would call it cold). A subagent may run after it, but reads a
+    /// context of its own, so it says nothing about this one going cold.
     pub own_last: u64,
     /// The model of the chat's own last turn, used to price a return to it.
     pub last_model: String,
@@ -293,10 +295,16 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
     r.models = models.into_values().collect();
     r.models.sort_by(|a, b| b.cost.total_cmp(&a.cost));
     r.sessions = sessions
-        .into_values()
-        .map(|(mut s, spent, subs, own)| {
+        .into_iter()
+        .map(|(root, (mut s, spent, subs, own))| {
             s.model = spent.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(m, _)| m.to_string()).unwrap_or_default();
             s.subagents = subs.len();
+            // An event's `t` can fall well before a turn actually finishes,
+            // so the transcript's own mtime, which Cursor keeps live, can
+            // call a chat warm after its last known event would call it cold.
+            if let Some(&mtime) = chats.mtimes.get(root) {
+                s.own_last = s.own_last.max(mtime);
+            }
             s.window = estimate_window(&s.last_model, &own[own.len().saturating_sub(3)..]);
             if let Some(rate) = rates.get(s.last_model.as_str()) {
                 s.per_call = Some(s.window as f64 * rate.cache_read);
@@ -464,6 +472,27 @@ mod tests {
         assert_eq!(r.sessions[1].title, "chat zzzzzzzz");
         let models: Vec<_> = r.models.iter().map(|m| (m.model.as_str(), m.turns)).collect();
         assert_eq!(models, [("opus", 2), ("sonnet", 2)]);
+    }
+
+    #[test]
+    fn own_last_takes_the_later_of_the_event_and_the_transcript() {
+        let events = [turn("1", "2026-11-09T05:00:00Z", "a", "opus", 100.0, 0, 0)];
+        let now = ts("2026-11-09T05:10:00Z");
+
+        // The transcript moved after the event's own timestamp: own_last
+        // follows it, so the chat still reads as warm.
+        let mut c = chats();
+        c.mtimes.insert("a".into(), ts("2026-11-09T05:08:00Z"));
+        let r = build(&events, &c, None, Range::Week, now, NY);
+        assert_eq!(r.sessions[0].own_last, ts("2026-11-09T05:08:00Z"));
+
+        // A stale or missing mtime never pulls own_last backwards.
+        let mut c = chats();
+        c.mtimes.insert("a".into(), ts("2026-11-09T04:00:00Z"));
+        let r = build(&events, &c, None, Range::Week, now, NY);
+        assert_eq!(r.sessions[0].own_last, ts("2026-11-09T05:00:00Z"));
+        let r = build(&events, &chats(), None, Range::Week, now, NY);
+        assert_eq!(r.sessions[0].own_last, ts("2026-11-09T05:00:00Z"), "no mtime recorded");
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod cursor;
 mod flow;
 mod git;
 mod report;
+mod status;
 mod ui;
 mod worker;
 
@@ -25,6 +26,18 @@ const FRAME: Duration = Duration::from_millis(1000 / 12);
 const REBUILD: Duration = Duration::from_secs(5);
 
 fn main() -> io::Result<()> {
+    match std::env::args().nth(1) {
+        None => {}
+        Some(arg) if arg == "status" => {
+            status::run();
+            return Ok(());
+        }
+        Some(arg) => {
+            eprintln!("usage: tend [status]\nunknown argument: {arg}");
+            std::process::exit(1);
+        }
+    }
+
     let (tx, rx) = mpsc::channel();
     let (wake, woken) = mpsc::channel();
     worker::spawn(tx, woken);
