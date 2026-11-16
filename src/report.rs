@@ -99,8 +99,25 @@ pub struct SessionRow {
     pub cost: f64,
     pub tokens: Tokens,
     pub misses: usize,
-    /// Unix seconds of the last turn.
+    /// Unix seconds of the last turn, the chat's own or a subagent's.
     pub last: u64,
+    /// Unix seconds of the chat's own last turn. A subagent may run after
+    /// it, but reads a context of its own, so it says nothing about this
+    /// one going cold.
+    pub own_last: u64,
+    /// The model of the chat's own last turn, used to price a return to it.
+    pub last_model: String,
+    /// The estimated current size of the chat's own context. See
+    /// `estimate_window`.
+    pub window: u64,
+    /// What one more tool call would cost to reread the window, at
+    /// `last_model`'s fitted rate. None if too few turns have fit one.
+    pub per_call: Option<f64>,
+    /// What the next turn would cost to write the window again, once the
+    /// cache has gone cold.
+    pub resume: Option<f64>,
+    /// This range's cache-read spend, at each turn's own model's rate.
+    pub reads_cost: f64,
 }
 
 #[derive(Default)]
@@ -147,6 +164,23 @@ pub fn hit_rate(t: &Tokens) -> Option<f64> {
     (all > 0).then(|| t.cache_read as f64 / all as f64)
 }
 
+/// A chat's current context size, estimated from its own last turns (not
+/// its subagents', which read a context of their own). A turn's tokens are
+/// summed over every call in it, and each call rereads the whole context.
+/// On Claude models the uncached input is two tokens a call and two more,
+/// so it counts the calls, and the last turn's total input over its calls
+/// is the window: on Cursor's events, consecutive turns' estimates agree
+/// within 3% at the median. Other models don't count, so the smallest total
+/// input among the turns passed in stands in, since every turn makes at
+/// least one call. The caller passes the last three, oldest first.
+fn estimate_window(model: &str, last_turns: &[Tokens]) -> u64 {
+    let counted = last_turns.last().filter(|t| model.starts_with("claude") && t.input >= 4 && t.input % 2 == 0);
+    if let Some(t) = counted {
+        return t.all_input() / (t.input / 2 - 1);
+    }
+    last_turns.iter().map(Tokens::all_input).min().unwrap_or(0)
+}
+
 fn add(sum: &mut Tokens, t: &Tokens) {
     sum.input += t.input;
     sum.cache_write += t.cache_write;
@@ -163,8 +197,9 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
 
     let mut by_day: HashMap<i64, f64> = HashMap::new();
     let mut models: HashMap<&str, ModelRow> = HashMap::new();
-    // Each chat's row, its cost per model and the subagents seen.
-    type Building<'a> = (SessionRow, HashMap<&'a str, f64>, HashSet<&'a str>);
+    // Each chat's row, its cost per model, the subagents seen and its own
+    // turns' tokens, oldest first (for estimating its window).
+    type Building<'a> = (SessionRow, HashMap<&'a str, f64>, HashSet<&'a str>, Vec<Tokens>);
     let mut sessions: HashMap<&str, Building> = HashMap::new();
     let mut last_turn: HashMap<&str, &Event> = HashMap::new();
     let rates = fit_rates(events);
@@ -209,7 +244,7 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
 
         let root = chats.root(&e.conversation);
         let chat = chats.chats.get(root);
-        let (s, spent, subs) = sessions.entry(root).or_insert_with(|| {
+        let (s, spent, subs, own) = sessions.entry(root).or_insert_with(|| {
             let row = SessionRow {
                 title: chat.map(|c| c.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| short_id(root)),
                 place: chat.map(|c| c.place.clone()).unwrap_or_default(),
@@ -221,16 +256,29 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
                 tokens: Tokens::default(),
                 misses: 0,
                 last: 0,
+                own_last: 0,
+                last_model: String::new(),
+                window: 0,
+                per_call: None,
+                resume: None,
+                reads_cost: 0.0,
             };
-            (row, HashMap::new(), HashSet::new())
+            (row, HashMap::new(), HashSet::new(), Vec::new())
         });
         s.turns += 1;
         s.cost += c;
         s.last = s.last.max(e.t);
         add(&mut s.tokens, &tokens);
         *spent.entry(e.model.as_str()).or_default() += c;
-        if e.conversation != root {
+        if e.conversation == root {
+            s.own_last = s.own_last.max(e.t);
+            s.last_model = e.model.clone();
+            own.push(tokens);
+        } else {
             subs.insert(e.conversation.as_str());
+        }
+        if let Some(rate) = rates.get(e.model.as_str()) {
+            s.reads_cost += tokens.cache_read as f64 * rate.cache_read;
         }
 
         if let Some(cause) = prev.and_then(|p| miss_cause(p, e)) {
@@ -246,9 +294,14 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
     r.models.sort_by(|a, b| b.cost.total_cmp(&a.cost));
     r.sessions = sessions
         .into_values()
-        .map(|(mut s, spent, subs)| {
+        .map(|(mut s, spent, subs, own)| {
             s.model = spent.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(m, _)| m.to_string()).unwrap_or_default();
             s.subagents = subs.len();
+            s.window = estimate_window(&s.last_model, &own[own.len().saturating_sub(3)..]);
+            if let Some(rate) = rates.get(s.last_model.as_str()) {
+                s.per_call = Some(s.window as f64 * rate.cache_read);
+                s.resume = Some(s.window as f64 * rate.cache_write);
+            }
             s
         })
         .collect();
@@ -405,6 +458,9 @@ mod tests {
         assert_eq!((s.title.as_str(), s.place.as_str(), s.model.as_str()), ("Fix the build", "tend", "opus"));
         assert_eq!((s.turns, s.subagents), (3, 1));
         assert!((s.cost - 1.4).abs() < 1e-9, "{}", s.cost);
+        assert_eq!(s.window, 10, "only its own turn counts, not its subagent's");
+        assert_eq!(s.own_last, ts("2026-11-09T05:00:00Z"), "the subagent's later turns don't touch it");
+        assert_eq!(s.per_call, None, "too few turns to fit a rate");
         assert_eq!(r.sessions[1].title, "chat zzzzzzzz");
         let models: Vec<_> = r.models.iter().map(|m| (m.model.as_str(), m.turns)).collect();
         assert_eq!(models, [("opus", 2), ("sonnet", 2)]);
@@ -429,6 +485,8 @@ mod tests {
         assert_eq!(r.cache.recached, 192_000);
         assert!(r.cache.misses.iter().all(|m| m.extra.is_none()), "too few turns to fit a rate");
         assert_eq!(r.sessions[0].misses, 2);
+        assert_eq!(r.sessions[0].window, 3_010, "the smallest total input among the last three turns");
+        assert_eq!(r.sessions[0].per_call, None, "too few turns to fit a rate");
         let hit = hit_rate(&r.cache.tokens).unwrap();
         assert!((hit - 100_000.0 / 397_050.0).abs() < 1e-9, "{hit}");
 
@@ -453,5 +511,54 @@ mod tests {
         let rates = fit_rates(&events);
         let r = rates["opus"];
         assert!((r.cache_write - w).abs() < 1e-12 && (r.cache_read - rd).abs() < 1e-12, "{r:?}");
+    }
+
+    #[test]
+    fn window_is_the_smallest_of_the_turns_given() {
+        // A turn with one tool call reads the context about once; one with
+        // many tool calls rereads it several times over.
+        let turns = [
+            Tokens { input: 0, cache_write: 0, cache_read: 834_000, output: 900 },
+            Tokens { input: 0, cache_write: 2_000, cache_read: 417_000, output: 300 },
+            Tokens { input: 0, cache_write: 0, cache_read: 419_000, output: 500 },
+        ];
+        assert_eq!(estimate_window("gpt-5.6", &turns), 419_000);
+        assert_eq!(estimate_window("gpt-5.6", &[]), 0, "no own turns yet");
+    }
+
+    #[test]
+    fn window_divides_a_claude_turn_by_its_calls() {
+        // Five calls: two input tokens each and two more.
+        let last = Tokens { input: 12, cache_write: 4_692, cache_read: 1_332_691, output: 3_637 };
+        let turns = [Tokens { input: 6, cache_write: 1_766, cache_read: 519_243, output: 595 }, last];
+        assert_eq!(estimate_window("claude-opus-5-5-high", &turns), 1_337_395 / 5);
+        assert_eq!(estimate_window("gpt-5.6", &turns), 521_015, "no call count, so the smallest turn");
+    }
+
+    #[test]
+    fn window_prices_a_return_with_the_models_fitted_rate() {
+        // The same turns as `rates_fit_the_bill`, so the fit is exact.
+        let (w, rd, o) = (5.25e-6, 0.45e-6, 20.25e-6);
+        let base = ts("2026-11-09T04:00:00Z");
+        let events: Vec<Event> = (0..8u64)
+            .map(|i| {
+                let t = Tokens { input: 4 + i, cache_write: 1_000 + 7_000 * i, cache_read: 190_000 + 9_000 * i * i, output: 60 + 300 * i };
+                let dollars = (t.input + t.cache_write) as f64 * w + t.cache_read as f64 * rd + t.output as f64 * o;
+                Event { id: i.to_string(), t: base + i * 300, conversation: "a".into(), model: "opus".into(), cents: dollars * 100.0, tokens: Some(t) }
+            })
+            .collect();
+        let now = base + 8 * 300;
+        let r = build(&events, &chats(), None, Range::Week, now, NY);
+        assert_eq!(r.sessions.len(), 1);
+        let s = &r.sessions[0];
+        // The smallest total input among turns 5, 6 and 7 (0-indexed), the
+        // last three: it falls at turn 5, since cache read grows with i².
+        let window = (4 + 5) + (1_000 + 7_000 * 5) + (190_000 + 9_000 * 5 * 5);
+        assert_eq!(s.window, window);
+        assert_eq!((s.last_model.as_str(), s.own_last), ("opus", base + 7 * 300));
+        assert!((s.per_call.unwrap() - window as f64 * rd).abs() < 1e-9, "{:?}", s.per_call);
+        assert!((s.resume.unwrap() - window as f64 * w).abs() < 1e-9, "{:?}", s.resume);
+        let total_reads: u64 = (0..8u64).map(|i| 190_000 + 9_000 * i * i).sum();
+        assert!((s.reads_cost - total_reads as f64 * rd).abs() < 1e-9, "{}", s.reads_cost);
     }
 }
