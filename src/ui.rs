@@ -259,8 +259,53 @@ fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut u
         return;
     }
 
-    const NUMS: [(&str, u16); 6] = [("TURNS", 5), ("SUBS", 4), ("HIT", 6), ("MISS", 4), ("COST", 9), ("LAST", 4)];
-    let nums_w: u16 = NUMS.iter().map(|(_, w)| w + GAP).sum();
+    // WINDOW, RESUME and WARM are the point of this table, so they always
+    // show; READS and CALL (per-call cost) are dropped first, in that
+    // order, once the popup is too narrow for them.
+    const TURNS: (&str, u16) = ("TURNS", 5);
+    const SUBS: (&str, u16) = ("SUBS", 4);
+    const HIT: (&str, u16) = ("HIT", 6);
+    const MISS: (&str, u16) = ("MISS", 4);
+    const COST: (&str, u16) = ("COST", 9);
+    const READS: (&str, u16) = ("READS", 7);
+    const WINDOW: (&str, u16) = ("WINDOW", 6);
+    const CALL: (&str, u16) = ("CALL", 6);
+    const RESUME: (&str, u16) = ("RESUME", 7);
+    const WARM: (&str, u16) = ("WARM", 4);
+    const LAST: (&str, u16) = ("LAST", 4);
+    let gap_w = |cols: &[(&str, u16)]| -> u16 { cols.iter().map(|(_, w)| w + GAP).sum() };
+    let base = [TURNS, SUBS, HIT, MISS, COST, WINDOW, RESUME, WARM, LAST];
+    // Leave room for the text columns at the floor the shrink loop below
+    // settles on (chat, place and model; branch can go to zero) before
+    // giving up on the softer numeric ones.
+    let text_floor = 16 + 14 + 12 + GAP * 3;
+    let available = a.width.saturating_sub(text_floor).saturating_sub(gap_w(&base));
+    let show_call = CALL.1 + GAP <= available;
+    let show_reads = show_call && CALL.1 + GAP + READS.1 + GAP <= available;
+    // Narrower still, subagents and misses go before the chat title gets
+    // shorter than 16; the cache tab has the misses.
+    let core = [TURNS, HIT, COST, WINDOW, RESUME, WARM, LAST];
+    let room = a.width.saturating_sub(16 + GAP * 3).saturating_sub(gap_w(&core));
+    let show_miss = room >= MISS.1 + GAP;
+    let show_subs = room >= MISS.1 + GAP + SUBS.1 + GAP;
+    let mut nums: Vec<(&str, u16)> = vec![TURNS];
+    if show_subs {
+        nums.push(SUBS);
+    }
+    nums.push(HIT);
+    if show_miss {
+        nums.push(MISS);
+    }
+    nums.push(COST);
+    if show_reads {
+        nums.push(READS);
+    }
+    nums.push(WINDOW);
+    if show_call {
+        nums.push(CALL);
+    }
+    nums.extend([RESUME, WARM, LAST]);
+    let nums_w: u16 = gap_w(&nums);
     // A column with nothing in it is left out.
     let widest = |f: &dyn Fn(&report::SessionRow) -> u16, title: &str, cap: u16| match r.sessions.iter().map(f).max() {
         Some(0) | None => 0,
@@ -270,7 +315,10 @@ fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut u
     let mut place = widest(&|s| width(&s.place), "WHERE", 30);
     let mut branch = widest(&|s| width(&s.branch), "BRANCH", 24);
     let mut model = widest(&|s| width(&s.model), "MODEL", 24);
-    // Give up width from the softer columns until everything fits.
+    // Give up width from the softer columns until everything fits. With the
+    // window, resume and warm columns always in `nums`, a narrow popup can
+    // need more than branch and model have to give, so where and model go
+    // next, and chat gives up everything but a sliver.
     let fits = |c: u16, p: u16, b: u16, m: u16| c + p + b + m + GAP * 3 + nums_w <= a.width;
     while !fits(chat, place, branch, model) {
         if branch > 10 {
@@ -283,6 +331,12 @@ fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut u
             chat -= 1;
         } else if branch > 0 {
             branch = 0;
+        } else if model > 0 {
+            model = 0;
+        } else if place > 0 {
+            place = 0;
+        } else if chat > 4 {
+            chat -= 1;
         } else {
             break;
         }
@@ -290,7 +344,7 @@ fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut u
     // Leftover width goes to the chat title.
     let used = chat + place + branch + model + GAP * 3 + nums_w;
     chat += a.width.saturating_sub(used).min(widest(&|s| width(&s.title), "CHAT", 80).saturating_sub(chat));
-    let cols = Columns::new(&[("CHAT", chat), ("WHERE", place), ("BRANCH", branch), ("MODEL", model)], &NUMS);
+    let cols = Columns::new(&[("CHAT", chat), ("WHERE", place), ("BRANCH", branch), ("MODEL", model)], &nums);
     cols.titles(buf, a.left, top + 1);
 
     let now = clock::now();
@@ -303,15 +357,40 @@ fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut u
             (&s.model, Style::new().fg(MUTED)),
         ]);
         let dash = |n: usize| if n == 0 { "·".to_string() } else { n.to_string() };
-        cols.numbers(buf, x, y, &[
-            (s.turns.to_string(), Style::new().fg(MUTED)),
-            (dash(s.subagents), Style::new().fg(MUTED)),
-            (report::hit_rate(&s.tokens).map(percent).unwrap_or_default(), Style::new().fg(MUTED)),
-            (dash(s.misses), Style::new().fg(if s.misses > 0 { AMBER } else { MUTED })),
-            (dollars(s.cost), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
-            (short(now.saturating_sub(s.last)), Style::new().fg(DIM)),
-        ]);
+        let priced = |v: Option<f64>, f: fn(f64) -> String| v.map(f).unwrap_or_else(|| "–".into());
+        let mut values: Vec<(String, Style)> = vec![(s.turns.to_string(), Style::new().fg(MUTED))];
+        if show_subs {
+            values.push((dash(s.subagents), Style::new().fg(MUTED)));
+        }
+        values.push((report::hit_rate(&s.tokens).map(percent).unwrap_or_default(), Style::new().fg(MUTED)));
+        if show_miss {
+            values.push((dash(s.misses), Style::new().fg(if s.misses > 0 { AMBER } else { MUTED })));
+        }
+        values.push((dollars(s.cost), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)));
+        if show_reads {
+            values.push((dollars(s.reads_cost), Style::new().fg(MUTED)));
+        }
+        values.push((tokens(s.window), Style::new().fg(SOFT)));
+        if show_call {
+            values.push((priced(s.per_call, cents), Style::new().fg(MUTED)));
+        }
+        let (warm_text, warm_color) = warm(now, s.own_last);
+        values.push((priced(s.resume, dollars), Style::new().fg(TEXT)));
+        values.push((warm_text, Style::new().fg(warm_color)));
+        values.push((short(now.saturating_sub(s.last)), Style::new().fg(DIM)));
+        cols.numbers(buf, x, y, &values);
     }
+}
+
+/// `4m` while the chat's own cache is still warm, `cold` once `CACHE_TTL`
+/// has passed since its own last turn, or `–` when it hasn't had one in
+/// this range (so there's nothing to judge warmth from).
+fn warm(now: u64, own_last: u64) -> (String, Color) {
+    if own_last == 0 {
+        return ("–".into(), MUTED);
+    }
+    let idle = now.saturating_sub(own_last);
+    if idle >= report::CACHE_TTL { ("cold".into(), DIM) } else { (short(report::CACHE_TTL - idle), MINT) }
 }
 
 // ── cache ───────────────────────────────────────────────────────────────────
@@ -608,6 +687,11 @@ fn dollars(d: f64) -> String {
     }
     let sign = if cents < 0 { "-" } else { "" };
     format!("{sign}${grouped}.{:02}", cents.abs() % 100)
+}
+
+/// `19¢`, or dollars once it reaches one: `$1.05`.
+fn cents(d: f64) -> String {
+    if d < 1.0 { format!("{}¢", (d * 100.0).round() as i64) } else { dollars(d) }
 }
 
 /// `94%`, `0.5%`, and `<0.1%` for anything above zero that would round to it.
