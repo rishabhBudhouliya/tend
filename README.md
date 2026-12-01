@@ -4,6 +4,10 @@ A small TUI that opens in a tmux popup and shows what Cursor's agents have cost:
 
 It only reads. It changes nothing in Cursor or in any config, has no daemon, and costs nothing once the popup is closed. The one file it writes is a cache of fetched usage, `~/.local/state/tend/cursor-usage.json`.
 
+![Overview: billing cycle, plan usage, spend today and over 30 days, cost per model](docs/overview.png)
+
+![Sessions: each active chat's prompts by estimated context length, with its spend](docs/sessions.png)
+
 ## Install
 
 ```
@@ -21,8 +25,9 @@ Drop `-B` to keep tmux's popup border. `tend` also runs fine outside tmux.
 ## Keys
 
 - Tab, `h` / `l` or the arrow keys switch between overview, sessions and cache. `1`, `2` and `3` jump to one.
-- `r` cycles the range of the tables: today, the last 7 days, the last 30 days.
-- `j` / `k` scroll the sessions and cache tables.
+- The popup opens on today. Press `r` to cycle through today, the last 7 days, and the billing cycle reported by Cursor.
+- `j` / `k` scroll the sessions and cache views.
+- `v` switches between the Sessions chart and list.
 - `u` fetches now instead of waiting for the next minute.
 - `q`, Esc or Ctrl-C close the popup.
 
@@ -43,10 +48,12 @@ Prices come from the last fetch tend made, so they're only as fresh as that: ope
 **Overview.** The billing cycle and how much of the plan's included usage it has used, for named models and for all models with Auto, as Cursor reports it. On-demand spend, yours and the team's against its limit. Then the spend today, in the last 24 hours, the last 7 days and this cycle, and as height allows:
 
 - Today's cost per 10 minutes, midnight to midnight. A narrow popup widens the buckets to 20, 30 or 60 minutes so the whole day fits.
-- Cost per day for up to the last 30 days.
+- Cost per day for up to the last 30 days, or for the billing cycle when selected.
 - Cost per model in the range, with turns, cache hit rate, output tokens and share.
 
-**Sessions.** One row per chat in the range, most expensive first, with its repo and branch, the model it spent most on, its turns, subagents, cache hit rate, cache misses and cost. Then, priced at the model of its own latest turn:
+**Sessions.** Up to five chats with a billed turn or transcript update in the last 30 minutes, ranked by recorded spend. Each filled ridge shows how many prompts in the selected range fell into each estimated context-length bucket. The ridges overlap and share the same token axis and prompt-count scale. The top spender is highlighted. The chart uses the parent chat's billed turns with token counts. When some counts are missing, the prompt label shows how many turns could be plotted. Spend carries across midnight and turns amber at $2 and red at $3. The chart updates as Cursor reports new turns.
+
+Press `v` for the list, which shows the active chats with billed turns in the selected range. A wide popup includes repo and branch, model, turns, subagents, cache hit rate, cache misses and cost. It also shows these values at the model of the chat's latest turn in that range:
 
 - **window**: its current context size, estimated. Cursor reports tokens per turn, summed over every model call inside it, not the size of the context, and every call rereads the whole context. On Claude models a turn's uncached input is two tokens a call and two more, so it counts the calls, and the last turn's total input over its calls is the window; on Cursor's events, consecutive turns' estimates agree within 3% at the median. Other models don't count their calls, so the smallest total input among the chat's last three turns stands in, which is too high when all three made several calls.
 - **per call**: window × the model's cache-read rate, what one more tool call would cost just to reread it.
@@ -55,7 +62,7 @@ Prices come from the last fetch tend made, so they're only as fresh as that: ope
 - **reads**, if the popup is wide enough: the chat's cache-read spend in the range.
 - **last**: how long ago its last turn was.
 
-A subagent's turns and cost count toward the chat that started it; its window and warm don't, since a subagent reads a context of its own. When a model has too few turns to fit a rate, per call and resume show `–`. A narrow popup drops reads, then per call, then where, branch and model, then misses and subagents.
+A subagent's turns and cost count toward the chat that started it; its window and warm don't, since a subagent reads a context of its own. When a model has too few turns to fit a rate, per call and resume show `–`. A narrow popup shows session, context, turns and cost.
 
 **Cache.** The share of input tokens read from the prompt cache in the range, the misses, the tokens they wrote again, and about what that cost over reading them. Then one row per miss, most recent first, with its cause:
 
@@ -84,4 +91,6 @@ The first open fetches the last 60 days, 500 events a page. After that, each min
 - A miss's cost counts every token the turn wrote to the cache, which includes the few a warm turn would have written anyway.
 - A session's window is an estimate, not a count: Cursor reports tokens per turn, summed over every model call inside it, not the size of the context itself.
 
-The background is a port of the hero shader on [llm.recurse.com](https://llm.recurse.com/), drawn with half-block characters at 12 fps, redrawing only the cells whose colour has moved.
+## License
+
+MIT. See [LICENSE](LICENSE).

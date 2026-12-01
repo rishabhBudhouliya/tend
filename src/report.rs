@@ -2,6 +2,7 @@
 //! by model, by session and what the prompt cache did.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range as TimeRange;
 
 use crate::chats::Chats;
 use crate::clock;
@@ -18,20 +19,22 @@ pub const HISTORY_DAYS: i64 = 30;
 pub const CACHE_TTL: u64 = 300;
 /// A turn has to write this much to the cache to count as a miss.
 const MISS_MIN_TOKENS: u64 = 20_000;
+pub const SESSION_IDLE: u64 = 30 * 60;
+const SESSION_LIMIT: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Range {
     Today,
     Week,
-    Month,
+    Cycle,
 }
 
 impl Range {
     pub fn next(self) -> Range {
         match self {
             Range::Today => Range::Week,
-            Range::Week => Range::Month,
-            Range::Month => Range::Today,
+            Range::Week => Range::Cycle,
+            Range::Cycle => Range::Today,
         }
     }
 
@@ -39,15 +42,15 @@ impl Range {
         match self {
             Range::Today => "today",
             Range::Week => "last 7 days",
-            Range::Month => "last 30 days",
+            Range::Cycle => "billing cycle",
         }
     }
 
-    fn start(self, now: u64, utc_offset: i64) -> u64 {
+    fn bounds(self, now: u64, utc_offset: i64, limits: Option<&Limits>) -> TimeRange<u64> {
         match self {
-            Range::Today => clock::local_midnight(now, utc_offset),
-            Range::Week => now.saturating_sub(7 * 86400),
-            Range::Month => now.saturating_sub(30 * 86400),
+            Range::Today => clock::local_midnight(now, utc_offset)..u64::MAX,
+            Range::Week => now.saturating_sub(7 * 86400)..u64::MAX,
+            Range::Cycle => limits.map_or(0..0, |l| l.cycle_start..l.cycle_end),
         }
     }
 }
@@ -61,8 +64,7 @@ pub struct Report {
     pub cycle: Option<f64>,
     /// Today's cost per ten minutes, from local midnight.
     pub buckets: Vec<f64>,
-    /// Cost per day, oldest first, ending today. Starts at the first day with
-    /// any turns, at most `HISTORY_DAYS` back.
+    /// Cost per day, oldest first, for the selected cycle or recent history.
     pub days: Vec<DayCost>,
     /// Everything below is for the chosen range.
     pub cost: f64,
@@ -71,6 +73,8 @@ pub struct Report {
     pub models: Vec<ModelRow>,
     /// Most expensive first.
     pub sessions: Vec<SessionRow>,
+    /// Recently active chats, ranked by spend across all retained events.
+    pub active_sessions: Vec<ActiveSession>,
     pub cache: Cache,
 }
 
@@ -89,6 +93,7 @@ pub struct ModelRow {
 
 /// A chat, with its subagents' turns folded in.
 pub struct SessionRow {
+    pub id: String,
     pub title: String,
     pub place: String,
     pub branch: String,
@@ -120,6 +125,16 @@ pub struct SessionRow {
     pub resume: Option<f64>,
     /// This range's cache-read spend, at each turn's own model's rate.
     pub reads_cost: f64,
+}
+
+pub struct ActiveSession {
+    pub id: String,
+    pub title: String,
+    pub cost: f64,
+    /// Parent chat turns in the selected range.
+    pub prompts: usize,
+    /// Estimated context length for each of those turns with usable counts.
+    pub contexts: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -193,7 +208,8 @@ fn add(sum: &mut Tokens, t: &Tokens) {
 /// `events` must be oldest first.
 pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Range, now: u64, utc_offset: i64) -> Report {
     let midnight = clock::local_midnight(now, utc_offset);
-    let from = range.start(now, utc_offset);
+    let bounds = range.bounds(now, utc_offset, limits);
+    let cycle_bounds = Range::Cycle.bounds(now, utc_offset, limits);
     let dollars = |e: &Event| e.cents / 100.0;
     let mut r = Report { buckets: vec![0.0; BUCKETS], cycle: limits.map(|_| 0.0), ..Report::default() };
 
@@ -203,19 +219,22 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
     // turns' tokens, oldest first (for estimating its window).
     type Building<'a> = (SessionRow, HashMap<&'a str, f64>, HashSet<&'a str>, Vec<Tokens>);
     let mut sessions: HashMap<&str, Building> = HashMap::new();
+    let mut session_events: HashMap<&str, Vec<&Event>> = HashMap::new();
     let mut last_turn: HashMap<&str, &Event> = HashMap::new();
     let rates = fit_rates(events);
 
     for e in events {
         let c = dollars(e);
-        *by_day.entry(clock::local_day(e.t, utc_offset)).or_default() += c;
+        if range != Range::Cycle || cycle_bounds.contains(&e.t) {
+            *by_day.entry(clock::local_day(e.t, utc_offset)).or_default() += c;
+        }
         if e.t + 86400 >= now {
             r.last_24h += c;
         }
         if e.t + 7 * 86400 >= now {
             r.week += c;
         }
-        if let Some(cycle) = r.cycle.as_mut().filter(|_| limits.is_some_and(|l| e.t >= l.cycle_start)) {
+        if let Some(cycle) = r.cycle.as_mut().filter(|_| cycle_bounds.contains(&e.t)) {
             *cycle += c;
         }
         if e.t >= midnight {
@@ -226,7 +245,9 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
         // A miss is judged against the conversation's previous turn, which
         // may fall before the range.
         let prev = last_turn.insert(e.conversation.as_str(), e);
-        if e.t < from {
+        let root = chats.root(&e.conversation);
+        session_events.entry(root).or_default().push(e);
+        if !bounds.contains(&e.t) {
             continue;
         }
         r.cost += c;
@@ -244,11 +265,11 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
         m.cost += c;
         add(&mut m.tokens, &tokens);
 
-        let root = chats.root(&e.conversation);
         let chat = chats.chats.get(root);
         let (s, spent, subs, own) = sessions.entry(root).or_insert_with(|| {
             let row = SessionRow {
-                title: chat.map(|c| c.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| short_id(root)),
+                id: root.to_string(),
+                title: chat_title(chats, root),
                 place: chat.map(|c| c.place.clone()).unwrap_or_default(),
                 branch: chat.map(|c| c.branch.clone()).unwrap_or_default(),
                 model: String::new(),
@@ -275,7 +296,9 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
         if e.conversation == root {
             s.own_last = s.own_last.max(e.t);
             s.last_model = e.model.clone();
-            own.push(tokens);
+            if tokens.all_input() > 0 {
+                own.push(tokens);
+            }
         } else {
             subs.insert(e.conversation.as_str());
         }
@@ -314,17 +337,77 @@ pub fn build(events: &[Event], chats: &Chats, limits: Option<&Limits>, range: Ra
         })
         .collect();
     r.sessions.sort_by(|a, b| b.cost.total_cmp(&a.cost));
+    r.active_sessions = active_sessions(session_events, chats, &bounds, now);
     r.cache.misses.reverse();
 
-    let today = clock::local_day(now, utc_offset);
-    let first = (today - (HISTORY_DAYS - 1)..=today).find(|n| by_day.contains_key(n)).unwrap_or(today);
-    r.days = (first..=today)
+    let days = if range == Range::Cycle {
+        if cycle_bounds.is_empty() || now < cycle_bounds.start {
+            return r;
+        }
+        let first = clock::local_day(cycle_bounds.start, utc_offset);
+        let last = clock::local_day(now.min(cycle_bounds.end - 1), utc_offset);
+        first..=last
+    } else {
+        let today = clock::local_day(now, utc_offset);
+        let first = (today - (HISTORY_DAYS - 1)..=today).find(|n| by_day.contains_key(n)).unwrap_or(today);
+        first..=today
+    };
+    r.days = days
         .map(|n| DayCost {
             label: clock::date((n * 86400 - utc_offset) as u64, utc_offset),
             cost: by_day.get(&n).copied().unwrap_or(0.0),
         })
         .collect();
     r
+}
+
+fn active_sessions(groups: HashMap<&str, Vec<&Event>>, chats: &Chats, bounds: &TimeRange<u64>, now: u64) -> Vec<ActiveSession> {
+    let mut active: Vec<_> = groups
+        .into_iter()
+        .filter_map(|(id, events)| {
+            let last_bill = events.last()?.t;
+            let activity = last_bill.max(chats.mtimes.get(id).copied().unwrap_or(0));
+            if !bounds.contains(&activity) || now.saturating_sub(activity) >= SESSION_IDLE {
+                return None;
+            }
+            let cost = events.iter().map(|e| e.cents).sum::<f64>() / 100.0;
+            Some((id, events, activity, cost))
+        })
+        .collect();
+    active.sort_unstable_by(|(id_a, _, activity_a, cost_a), (id_b, _, activity_b, cost_b)| {
+        cost_b.total_cmp(cost_a).then_with(|| activity_b.cmp(activity_a)).then_with(|| id_a.cmp(id_b))
+    });
+    active
+        .into_iter()
+        .take(SESSION_LIMIT)
+        .map(|(id, events, _, cost)| {
+            let (prompts, contexts) = prompt_contexts(&events, id, bounds);
+            ActiveSession { id: id.to_string(), title: chat_title(chats, id), cost, prompts, contexts }
+        })
+        .collect()
+}
+
+fn prompt_contexts(events: &[&Event], root: &str, bounds: &TimeRange<u64>) -> (usize, Vec<u64>) {
+    let mut recent = Vec::with_capacity(3);
+    let mut contexts = Vec::new();
+    let mut prompts = 0;
+    for event in events.iter().take_while(|e| e.t < bounds.end).filter(|e| e.conversation == root) {
+        let in_range = event.t >= bounds.start;
+        prompts += usize::from(in_range);
+        let Some(counts) = event.tokens.filter(|t| t.all_input() > 0) else { continue };
+        if recent.len() == 3 {
+            recent.remove(0);
+        }
+        recent.push(counts);
+        if in_range {
+            contexts.push(estimate_window(&event.model, &recent));
+        }
+    }
+    (prompts, contexts)
+}
+
+fn chat_title(chats: &Chats, id: &str) -> String {
+    chats.chats.get(id).filter(|c| !c.title.is_empty()).map_or_else(|| short_id(id), |c| c.title.clone())
 }
 
 /// Why `e` had to write its context to the cache again, if it did.
@@ -446,10 +529,74 @@ mod tests {
         assert_eq!(days, [("Nov 8", 3.0), ("Nov 9", 1.5)]);
         assert_eq!((r.cost, r.turns), (1.5, 2), "the range is today only");
 
-        let limits = Limits { cycle_start: ts("2026-11-09T05:40:00Z"), ..Limits::default() };
+        let limits = Limits {
+            cycle_start: ts("2026-11-09T05:40:00Z"),
+            cycle_end: ts("2026-12-09T05:40:00Z"),
+            ..Limits::default()
+        };
         let r = build(&events, &chats(), Some(&limits), Range::Week, now, NY);
         assert_eq!(r.cycle, Some(0.5));
         assert_eq!(r.cost, 4.5);
+    }
+
+    #[test]
+    fn cycle_uses_cursors_exact_start_and_end() {
+        let start = "2026-11-15T17:10:12Z";
+        let end = "2026-12-15T17:10:12Z";
+        let limits = Limits { cycle_start: ts(start), cycle_end: ts(end), ..Limits::default() };
+        let events = [
+            turn("1", "2026-11-15T17:10:11Z", "a", "opus", 100.0, 0, 0),
+            turn("2", start, "a", "opus", 200.0, 0, 0),
+            turn("3", "2026-12-15T17:10:11Z", "a", "opus", 300.0, 0, 0),
+            turn("4", end, "a", "opus", 400.0, 0, 0),
+        ];
+        let now = ts(end) + 60;
+        let r = build(&events, &chats(), Some(&limits), Range::Cycle, now, NY);
+        assert_eq!((r.cycle, r.turns, r.cost), (Some(5.0), 2, 5.0));
+        assert_eq!(r.sessions[0].turns, 2);
+        assert_eq!(r.days.first().map(|d| (d.label.as_str(), d.cost)), Some(("Nov 15", 2.0)));
+        assert_eq!(r.days.last().map(|d| (d.label.as_str(), d.cost)), Some(("Dec 15", 3.0)));
+        assert!(r.active_sessions.is_empty());
+        let r = build(&events, &chats(), None, Range::Cycle, now, NY);
+        assert_eq!((r.cycle, r.turns), (None, 0));
+        assert!(r.sessions.is_empty());
+    }
+
+    #[test]
+    fn active_charts_count_only_parent_prompts_with_context_in_the_range() {
+        let mut c = chats();
+        c.mtimes.insert("a".into(), ts("2026-11-09T05:34:00Z"));
+        let now = ts("2026-11-09T05:35:00Z");
+        let mut events = [
+            turn("1", "2026-11-09T04:40:00Z", "a", "claude", 200.0, 0, 99_990),
+            turn("2", "2026-11-09T05:05:00Z", "other", "claude", 500.0, 0, 0),
+            turn("3", "2026-11-09T05:13:00Z", "a", "claude", 25.0, 0, 199_990),
+            turn("4", "2026-11-09T05:15:00Z", "a", "claude", 25.0, 0, 0),
+            turn("5", "2026-11-09T05:16:00Z", "a-sub", "claude", 50.0, 0, 999_990),
+        ];
+        events[3].tokens = None;
+        let r = build(&events, &c, None, Range::Today, now, NY);
+        assert_eq!(r.cost, 6.0);
+        assert_eq!(r.active_sessions.len(), 1, "last billed exactly 30m ago is inactive");
+        let s = &r.active_sessions[0];
+        assert_eq!((s.id.as_str(), s.cost, s.prompts), ("a", 3.0, 2));
+        assert_eq!(s.contexts, [50_000]);
+
+        let r = build(&events[..1], &c, None, Range::Today, now, NY);
+        assert_eq!(r.turns, 0);
+        assert_eq!(r.active_sessions.len(), 1, "a live transcript can precede the next bill");
+        assert!(r.active_sessions[0].contexts.is_empty());
+    }
+
+    #[test]
+    fn active_charts_keep_the_five_highest_spending_recent_sessions() {
+        let events: Vec<_> = (0..7).map(|i| {
+            let id = i.to_string();
+            turn(&id, "2026-11-09T05:10:00Z", &id, "opus", f64::from(i) * 100.0, 0, 0)
+        }).collect();
+        let r = build(&events, &chats(), None, Range::Today, ts("2026-11-09T05:12:00Z"), NY);
+        let shown: Vec<_> = r.active_sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(shown, ["6", "5", "4", "3", "2"]);
     }
 
     #[test]

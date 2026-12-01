@@ -2,6 +2,9 @@
 name = "tend"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "A tmux popup that shows what Cursor's agents have cost"
+repository = "https://github.com/rishabhBudhouliya/tend"
 
 [dependencies]
 crossterm = "0.29.0"

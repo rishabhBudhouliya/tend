@@ -1,4 +1,4 @@
-//! Layout and text, drawn straight into the buffer over the moving field.
+//! Terminal layout and charts.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -8,16 +8,22 @@ use ratatui::text::Span;
 
 use crate::clock;
 use crate::cursor::Limits;
-use crate::flow;
-use crate::report::{self, Cause, DayCost, Range, Report};
+use crate::report::{self, ActiveSession, Cause, DayCost, Range, Report, SessionRow};
 use crate::worker::{Snapshot, Status};
 
-const TEXT: Color = Color::Rgb(0xe4, 0xeb, 0xe6);
-const SOFT: Color = Color::Rgb(0xcf, 0xd9, 0xd2);
-const MUTED: Color = Color::Rgb(0x9a, 0xae, 0xa1);
-const DIM: Color = Color::Rgb(0x66, 0x7d, 0x70);
+const BACKGROUND: Color = Color::Rgb(0x16, 0x19, 0x1e);
+const TEXT: Color = Color::Rgb(0xee, 0xf0, 0xf3);
+const SOFT: Color = Color::Rgb(0xcd, 0xd3, 0xdb);
+const MUTED: Color = Color::Rgb(0xa8, 0xb2, 0xbf);
+const DIM: Color = Color::Rgb(0x86, 0x92, 0xa2);
+const RULE: Color = Color::Rgb(0x4b, 0x58, 0x68);
 const MINT: Color = Color::Rgb(0x74, 0xe0, 0xa6);
 const AMBER: Color = Color::Rgb(0xe6, 0xc2, 0x7a);
+const RED: Color = Color::Rgb(0xf0, 0x91, 0x85);
+const RIDGE_FILL: Color = Color::Rgb(0x36, 0x42, 0x50);
+const RIDGE_EDGE: Color = Color::Rgb(0x79, 0x8b, 0x9e);
+const LEAD_FILL: Color = Color::Rgb(0x52, 0xb6, 0x83);
+const GRID: Color = Color::Rgb(0x32, 0x3b, 0x47);
 
 const GAP: u16 = 2;
 
@@ -47,10 +53,10 @@ pub struct View<'a> {
     pub snap: Option<&'a Snapshot>,
     pub tab: Tab,
     pub range: Range,
-    /// Rows scrolled in a table; clamped here to what there is.
+    /// Sessions or table rows scrolled, clamped to what there is.
     pub scroll: &'a mut usize,
     pub utc_offset: i64,
-    pub t: f32,
+    pub session_list: bool,
 }
 
 /// The usable rows and columns, inside the padding.
@@ -67,10 +73,10 @@ impl Area {
     }
 }
 
-pub fn draw(frame: &mut Frame, field: &mut flow::Field, view: View) {
+pub fn draw(frame: &mut Frame, view: View) {
     let area = frame.area();
     let buf = frame.buffer_mut();
-    field.paint(buf, area, view.t);
+    buf.set_style(area, Style::new().bg(BACKGROUND));
     if area.width < 40 || area.height < 10 {
         return;
     }
@@ -89,25 +95,46 @@ pub fn draw(frame: &mut Frame, field: &mut flow::Field, view: View) {
         return;
     };
     let limits = view.snap.and_then(|s| s.limits.as_ref());
+    if view.range == Range::Cycle && limits.is_none() && view.tab != Tab::Overview {
+        panel_message(buf, &a, a.top, ("waiting for Cursor's billing dates", MUTED));
+        return;
+    }
     match view.tab {
         Tab::Overview => overview(buf, &a, r, limits, view.range, view.utc_offset),
-        Tab::Sessions => sessions(buf, &a, r, view.range, view.scroll),
+        Tab::Sessions => sessions(buf, &a, r, view.range, view.scroll, view.session_list),
         Tab::Cache => cache(buf, &a, r, view.range, view.scroll, view.utc_offset),
     }
 }
 
 fn header(buf: &mut Buffer, a: &Area, y: u16, view: &View) {
+    let compact = a.width < 50;
+    let gap = if compact { 1 } else { GAP };
     let mut x = put(buf, a.left, y, "tend", 4, Style::new().fg(TEXT).add_modifier(Modifier::BOLD));
-    x += 3;
+    x += if compact { 1 } else { 3 };
     for (tab, name) in TABS {
         let style = if tab == view.tab {
             Style::new().fg(MINT).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(DIM)
         };
-        x = put(buf, x, y, name, a.right().saturating_sub(x), style) + GAP;
+        x = put(buf, x, y, name, a.right().saturating_sub(x), style) + gap;
     }
-    x = put(buf, x + 1, y, view.range.label(), a.right().saturating_sub(x + 1), Style::new().fg(MUTED));
+    let range_label = if view.range == Range::Cycle && a.width >= 66
+        && let Some(l) = view.snap.and_then(|s| s.limits.as_ref())
+    {
+        format!(
+            "{} · {} – {}",
+            view.range.label(), clock::date(l.cycle_start, view.utc_offset), clock::date(l.cycle_end, view.utc_offset)
+        )
+    } else {
+        match (compact, view.range) {
+            (true, Range::Week) => "7 days",
+            (true, Range::Cycle) => "cycle",
+            _ => view.range.label(),
+        }.to_string()
+    };
+    x += u16::from(!compact);
+    x = put(buf, x, y, &range_label, a.right().saturating_sub(x), Style::new().fg(MUTED));
     let mut keys = vec![("tab", "view"), ("r", "range")];
     if view.tab != Tab::Overview {
         keys.push(("j k", "scroll"));
@@ -133,8 +160,7 @@ fn footer(buf: &mut Buffer, a: &Area, y: u16, view: &View) {
 }
 
 fn panel_message(buf: &mut Buffer, a: &Area, y: u16, (msg, color): (&str, Color)) {
-    shade(buf, Rect::new(a.left - 1, y, a.width + 2, 2), 0.42, flow::FLOOR);
-    put(buf, a.left + 1, y + 1, msg, a.width - 1, Style::new().fg(color));
+    put(buf, a.left, y, msg, a.width, Style::new().fg(color));
 }
 
 // ── overview ────────────────────────────────────────────────────────────────
@@ -154,16 +180,17 @@ fn overview(buf: &mut Buffer, a: &Area, r: &Report, limits: Option<&Limits>, ran
         top = today_graph(buf, a, top, &r.buckets) + 2;
     }
     if room(top) >= graph_h + models_min && r.days.len() > 1 {
-        top = days_graph(buf, a, top, &r.days) + 2;
+        top = days_graph(buf, a, top, &r.days, range) + 2;
     }
-    if room(top) >= 3 {
+    if room(top) >= 3 && range == Range::Cycle && limits.is_none() {
+        panel_message(buf, a, top, ("waiting for Cursor's billing dates", MUTED));
+    } else if room(top) >= 3 {
         models(buf, a, top, r, range);
     }
 }
 
 /// The billing cycle and how much of the plan it has used. Returns the last row.
 fn plan(buf: &mut Buffer, a: &Area, top: u16, l: &Limits, utc_offset: i64) -> u16 {
-    shade(buf, Rect::new(a.left - 1, top, a.width + 2, 5), 0.42, flow::FLOOR);
     let now = clock::now();
     let title = format!(
         "billing cycle  {} – {} · resets in {}",
@@ -215,7 +242,6 @@ fn totals(buf: &mut Buffer, a: &Area, y: u16, r: &Report) -> u16 {
 fn models(buf: &mut Buffer, a: &Area, top: u16, r: &Report, range: Range) {
     let room = (a.bottom.saturating_sub(top + 1)) as usize;
     let n = r.models.len().min(room).max(1);
-    shade(buf, Rect::new(a.left - 1, top, a.width + 2, n as u16 + 2), 0.42, flow::FLOOR);
     let title = format!("by model · {} · {} turns · {}", range.label(), r.turns, dollars(r.cost));
     put(buf, a.left, top, &title, a.width, Style::new().fg(MUTED));
     if r.models.is_empty() {
@@ -243,19 +269,238 @@ fn models(buf: &mut Buffer, a: &Area, top: u16, r: &Report, range: Range) {
 
 // ── sessions ────────────────────────────────────────────────────────────────
 
-fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut usize) {
-    let top = a.top;
-    let room = (a.bottom.saturating_sub(top + 1)) as usize;
-    *scroll = (*scroll).min(r.sessions.len().saturating_sub(room));
-    let n = r.sessions.len().saturating_sub(*scroll).min(room).max(1);
-    shade(buf, Rect::new(a.left - 1, top, a.width + 2, n as u16 + 2), 0.42, flow::FLOOR);
-    let mut title = format!("{} chats · {} · most expensive first", r.sessions.len(), range.label());
-    if r.sessions.len() > room {
-        title += &format!(" · {}–{}", *scroll + 1, *scroll + n);
+fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut usize, list: bool) {
+    let active = &r.active_sessions;
+    if active.is_empty() {
+        *scroll = 0;
+        let idle = short(report::SESSION_IDLE);
+        panel_message(buf, a, a.top, (&format!("No sessions active in the last {idle}"), MUTED));
+        return;
     }
-    put(buf, a.left, top, &title, a.width, Style::new().fg(MUTED));
-    if r.sessions.is_empty() {
-        put(buf, a.left + 1, top + 1, "no turns in this range", a.width - 1, Style::new().fg(MUTED));
+
+    if list {
+        let rows: Vec<_> = active.iter().filter_map(|s| r.sessions.iter().find(|row| row.id == s.id)).collect();
+        let room = usize::from(a.bottom - a.top - 1);
+        *scroll = (*scroll).min(rows.len().saturating_sub(room));
+        let n = rows.len().saturating_sub(*scroll).min(room);
+        session_details(buf, a, &rows[*scroll..*scroll + n], range, clock::now());
+    } else {
+        session_chart(buf, a, active, scroll);
+    }
+}
+
+fn session_chart(buf: &mut Buffer, a: &Area, sessions: &[ActiveSession], scroll: &mut usize) {
+    let label_w = (a.width / 4).clamp(10, 30);
+    let spend_min = if a.width >= 76 { 14 } else { 9 };
+    let spend_w = sessions.iter().map(|s| width(&dollars(s.cost))).max().unwrap_or(0).clamp(spend_min, 16);
+    let plot = Rect::new(a.left + label_w + GAP, 0, a.width - label_w - spend_w - 2 * GAP, 0);
+    let (step, counts) = context_buckets(sessions, plot.width);
+    let bins = counts[0].len() as u16;
+    let peak = counts.iter().flatten().copied().max().unwrap_or(0);
+    let plot_top = a.top + 1;
+    let room = a.bottom - plot_top - 2;
+    // Keep space above the first baseline for peaks that rise past the row spacing.
+    let visible = sessions.len().min(usize::from(1 + room.saturating_sub(5) / 2));
+    let spacing = ((room - 1) / (visible as u16 + 1)).clamp(2, 4);
+    let ridge_height = (room - 1 - (visible as u16 - 1) * spacing).min(spacing * 2 + 1);
+    let first_baseline = plot_top + ridge_height;
+    let last_baseline = first_baseline + (visible as u16 - 1) * spacing;
+    *scroll = (*scroll).min(sessions.len() - visible);
+
+    let hint = if visible < sessions.len() {
+        format!("{}–{}/{} · v list", *scroll + 1, *scroll + visible, sessions.len())
+    } else {
+        "v list".into()
+    };
+    let hint_x = a.right() - width(&hint);
+    let legend_w = hint_x - a.left - GAP;
+    let legend = if peak == 0 {
+        "No context samples".into()
+    } else if legend_w >= 47 {
+        format!("Prompts per {} tokens · peak {peak}", tokens(step))
+    } else if legend_w >= 24 {
+        format!("Prompts / {} · peak {peak}", tokens(step))
+    } else {
+        format!("Prompts/{} tokens", tokens(step))
+    };
+    let title = "Context by session";
+    let legend_x = if width(title) + GAP + width(&legend) <= legend_w {
+        put(buf, a.left, a.top, title, width(title), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)) + GAP
+    } else {
+        a.left
+    };
+    put(buf, legend_x, a.top, &legend, legend_w - (legend_x - a.left), Style::new().fg(MUTED));
+    put(buf, hint_x, a.top, &hint, width(&hint), Style::new().fg(MUTED));
+    if first_baseline > plot_top + 1 {
+        put(buf, a.right() - width("Spend"), plot_top, "Spend", spend_w, Style::new().fg(MUTED));
+    }
+
+    let intervals = (plot.width / 14).clamp(1, 4).min(bins);
+    let ticks: Vec<_> = (0..=intervals).map(|i| i * bins / intervals).collect();
+    let boundary = |bin: u16| (u32::from(bin) * u32::from(plot.width) / u32::from(bins)) as u16;
+    let tick_x = |bin| plot.x + boundary(bin).min(plot.width - 1);
+    let middle_tick = |tick: usize| tick * 2 == usize::from(intervals);
+    if peak > 0 {
+        for (tick, &bin) in ticks.iter().enumerate().skip(1).take(usize::from(intervals - 1)) {
+            let color = if middle_tick(tick) { RULE } else { GRID };
+            for y in plot_top..=last_baseline {
+                put(buf, tick_x(bin), y, "┊", 1, Style::new().fg(color));
+            }
+        }
+    }
+
+    // Draw from top to bottom so each filled ridge covers the ones behind it.
+    for (i, (session, buckets)) in sessions.iter().zip(&counts).enumerate().skip(*scroll).take(visible) {
+        let baseline = first_baseline + (i - *scroll) as u16 * spacing;
+        let emphasis = if i == 0 { Modifier::BOLD } else { Modifier::empty() };
+        put(buf, a.left, baseline, &session.title, label_w, Style::new().fg(TEXT).add_modifier(emphasis));
+        let spend = dollars(session.cost);
+        let spend_color = match session.cost {
+            cost if cost >= 3.0 => RED,
+            cost if cost >= 2.0 => AMBER,
+            _ => TEXT,
+        };
+        let spend_len = width(&spend).min(spend_w);
+        put(buf, a.right() - spend_len, baseline, &spend, spend_len, Style::new().fg(spend_color).add_modifier(emphasis));
+
+        let samples = if session.contexts.len() == session.prompts {
+            session.prompts.to_string()
+        } else {
+            format!("{}/{}", session.contexts.len(), session.prompts)
+        };
+        let count = format!("{samples} prompts");
+        let count = if width(&count) <= spend_w { &count } else { &samples };
+        let count_len = width(count).min(spend_w);
+        put(buf, a.right() - count_len, baseline - 1, count, count_len, Style::new().fg(DIM));
+        if peak == 0 {
+            continue;
+        }
+
+        let rule = if baseline == last_baseline { DIM } else { RULE };
+        put(buf, plot.x, baseline, &"─".repeat(plot.width as usize), plot.width, Style::new().fg(rule));
+        let (fill, edge) = if i == 0 { (LEAD_FILL, MINT) } else { (RIDGE_FILL, RIDGE_EDGE) };
+        let centers = (0..bins).zip(buckets).map(|(bin, &count)| {
+            let left = boundary(bin);
+            let center = left + (boundary(bin + 1) - left - 1) / 2;
+            (center, count as f64)
+        });
+        for (column, count) in ridge_columns(centers, plot.width).enumerate() {
+            let x = plot.x + column as u16;
+            let eighths = (count / peak as f64 * f64::from(ridge_height * 8)).round() as u16;
+            let rows = eighths.div_ceil(8);
+            // Opaque fill hides the grid and any earlier ridge below this contour.
+            for row in 0..rows.saturating_sub(1) {
+                buf[(x, baseline - 1 - row)].set_symbol(BLOCKS[8]).set_fg(fill).set_bg(fill);
+            }
+            if rows > 0 {
+                let cell = &mut buf[(x, baseline - rows)];
+                let contour = eighths - (rows - 1) * 8;
+                if contour == 8 {
+                    cell.set_symbol(BLOCKS[6]).set_fg(fill).set_bg(edge);
+                } else {
+                    cell.set_symbol(BLOCKS[contour as usize]).set_fg(edge);
+                }
+            }
+        }
+    }
+
+    if peak > 0 {
+        let axis = last_baseline + 1;
+        let mut label_end = plot.x;
+        for (tick, bin) in ticks.into_iter().enumerate() {
+            let label = tokens(step.saturating_mul(u64::from(bin)));
+            let label_w = width(&label).min(plot.width);
+            let x = tick_x(bin).saturating_sub(label_w / 2).clamp(plot.x, plot.right() - label_w);
+            if x >= label_end {
+                let color = if middle_tick(tick) { TEXT } else { MUTED };
+                label_end = put(buf, x, axis, &label, label_w, Style::new().fg(color)) + 1;
+            }
+        }
+        let label = "Estimated context (tokens)";
+        let x = plot.x.saturating_add(plot.width / 2).saturating_sub(width(label) / 2).max(a.left);
+        put(buf, x, axis + 1, label, a.right() - x, Style::new().fg(MUTED));
+    }
+}
+
+/// Smooth the line between bucket centers without adding peaks or changing counts.
+fn ridge_columns(centers: impl Iterator<Item = (u16, f64)>, width: u16) -> impl Iterator<Item = f64> {
+    let points: Vec<_> = std::iter::once((0, 0.0))
+        .chain(centers)
+        .chain(std::iter::once((width - 1, 0.0)))
+        .collect();
+    let slopes: Vec<_> = points.windows(2)
+        .map(|p| (p[1].1 - p[0].1) / f64::from(p[1].0 - p[0].0))
+        .collect();
+    let tangents: Vec<_> = std::iter::once(0.0)
+        .chain(slopes.windows(2).map(|s| {
+            // Use a flat tangent at extrema and the harmonic mean where slopes agree.
+            let (left, right) = (s[0], s[1]);
+            if left * right > 0.0 { 2.0 * left * right / (left + right) } else { 0.0 }
+        }))
+        .chain(std::iter::once(0.0))
+        .collect();
+    let mut segment = 0;
+    (0..width).map(move |x| {
+        while x > points[segment + 1].0 {
+            segment += 1;
+        }
+        let (left, right) = (points[segment], points[segment + 1]);
+        let span = f64::from(right.0 - left.0);
+        let t = f64::from(x - left.0) / span;
+        let eased = left.1 + (right.1 - left.1) * t * t * (3.0 - 2.0 * t);
+        let slope = tangents[segment] * (1.0 - t) - tangents[segment + 1] * t;
+        (eased + span * t * (1.0 - t) * slope).clamp(left.1.min(right.1), left.1.max(right.1))
+    })
+}
+
+/// Shared, equally spaced buckets on rounded token boundaries.
+fn context_buckets(sessions: &[ActiveSession], columns: u16) -> (u64, Vec<Vec<usize>>) {
+    let maximum = sessions.iter().flat_map(|s| s.contexts.iter().copied()).max().unwrap_or(0);
+    let target = maximum.div_ceil(u64::from((columns / 4).clamp(1, 24))).max(1);
+    let magnitude = 10u64.pow(target.ilog10());
+    let step = [1u64, 2, 5, 10]
+        .into_iter()
+        .map(|n| n.saturating_mul(magnitude))
+        .find(|&n| n >= target)
+        .unwrap();
+    let bins = maximum.div_ceil(step).max(1) as usize;
+    let counts = sessions
+        .iter()
+        .map(|session| {
+            let mut counts = vec![0; bins];
+            for &context in &session.contexts {
+                counts[(context.saturating_sub(1) / step) as usize] += 1;
+            }
+            counts
+        })
+        .collect();
+    (step, counts)
+}
+
+fn session_details(buf: &mut Buffer, a: &Area, sessions: &[&SessionRow], range: Range, now: u64) {
+    let top = a.top;
+    let hint = "v chart";
+    let hint_x = a.right() - width(hint);
+    put(buf, a.left, top, &format!("Session details · {}", range.label()), hint_x - a.left - GAP, Style::new().fg(MUTED));
+    put(buf, hint_x, top, hint, width(hint), Style::new().fg(MUTED));
+    if sessions.is_empty() {
+        panel_message(buf, a, top + 2, ("No billed turns in this range", MUTED));
+        return;
+    }
+    if a.width < 76 {
+        let nums = [("CONTEXT", 7), ("TURNS", 5), ("COST", 8)];
+        let name = a.width - 7 - 5 - 8 - 3 * GAP;
+        let cols = Columns::new(&[("SESSION", name)], &nums);
+        cols.titles(buf, a.left, top + 1);
+        for (i, session) in sessions.iter().enumerate() {
+            let y = top + 2 + i as u16;
+            let x = cols.text(buf, a.left, y, &[(&session.title, Style::new().fg(TEXT))]);
+            cols.numbers(buf, x, y, &[
+                (tokens(session.window), Style::new().fg(SOFT)),
+                (session.turns.to_string(), Style::new().fg(SOFT)),
+                (dollars(session.cost), Style::new().fg(TEXT)),
+            ]);
+        }
         return;
     }
 
@@ -307,7 +552,7 @@ fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut u
     nums.extend([RESUME, WARM, LAST]);
     let nums_w: u16 = gap_w(&nums);
     // A column with nothing in it is left out.
-    let widest = |f: &dyn Fn(&report::SessionRow) -> u16, title: &str, cap: u16| match r.sessions.iter().map(f).max() {
+    let widest = |f: &dyn Fn(&SessionRow) -> u16, title: &str, cap: u16| match sessions.iter().map(|s| f(s)).max() {
         Some(0) | None => 0,
         Some(w) => w.max(width(title)).min(cap),
     };
@@ -347,8 +592,7 @@ fn sessions(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut u
     let cols = Columns::new(&[("CHAT", chat), ("WHERE", place), ("BRANCH", branch), ("MODEL", model)], &nums);
     cols.titles(buf, a.left, top + 1);
 
-    let now = clock::now();
-    for (i, s) in r.sessions.iter().skip(*scroll).take(n).enumerate() {
+    for (i, s) in sessions.iter().enumerate() {
         let y = top + 2 + i as u16;
         let x = cols.text(buf, a.left, y, &[
             (&s.title, Style::new().fg(TEXT)),
@@ -398,7 +642,6 @@ fn warm(now: u64, own_last: u64) -> (String, Color) {
 fn cache(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut usize, utc_offset: i64) {
     let c = &r.cache;
     let top = a.top;
-    shade(buf, Rect::new(a.left - 1, top, a.width + 2, 4), 0.42, flow::FLOOR);
     put(buf, a.left, top, &format!("prompt cache · {}", range.label()), a.width, Style::new().fg(MUTED));
 
     const LABEL: u16 = 10;
@@ -439,7 +682,6 @@ fn cache(buf: &mut Buffer, a: &Area, r: &Report, range: Range, scroll: &mut usiz
     }
     *scroll = (*scroll).min(c.misses.len().saturating_sub(room));
     let n = c.misses.len().saturating_sub(*scroll).min(room).max(1);
-    shade(buf, Rect::new(a.left - 1, top, a.width + 2, n as u16 + 2), 0.42, flow::FLOOR);
     let mut title = format!("misses, most recent first · a turn {} after the last one rewrites the cache", short(report::CACHE_TTL));
     if c.misses.len() > room {
         title = format!("misses {}–{} of {}, most recent first", *scroll + 1, *scroll + n, c.misses.len());
@@ -528,19 +770,20 @@ fn today_graph(buf: &mut Buffer, a: &Area, top: u16, buckets: &[f64]) -> u16 {
 }
 
 /// One bar per day, oldest on the left. Returns the row of the date labels.
-fn days_graph(buf: &mut Buffer, a: &Area, top: u16, days: &[DayCost]) -> u16 {
-    // At least one column of gap between bars, and at most three of bar.
-    let n = days.len().min((a.width / 2) as usize);
-    let step = (a.width / n as u16).clamp(2, 4);
+fn days_graph(buf: &mut Buffer, a: &Area, top: u16, days: &[DayCost], range: Range) -> u16 {
+    // Leave a gap between bars when there is room for one.
+    let n = days.len().min(a.width as usize);
+    let step = (a.width / n as u16).clamp(1, 4);
     let shown = &days[days.len() - n..];
     let values: Vec<f64> = shown.iter().map(|d| d.cost).collect();
     let peak = peak(&values, |i| format!("on {}", shown[i].label));
-    let axis = graph(buf, a, top, &format!("last {n} days · $ per day"), peak, &values, step, step - 1);
+    let title = if range == Range::Cycle { "billing cycle · $ per day".to_string() } else { format!("last {n} days · $ per day") };
+    let axis = graph(buf, a, top, &title, peak, &values, step, (step - 1).max(1));
     let after = put(buf, a.left, axis, &shown[0].label, a.width, Style::new().fg(DIM));
-    let today = "today";
-    let x = (a.left + n as u16 * step - 1).saturating_sub(width(today));
+    let last = if range == Range::Cycle { shown[n - 1].label.as_str() } else { "today" };
+    let x = (a.left + n as u16 * step - 1).saturating_sub(width(last));
     if x > after + 1 {
-        put(buf, x, axis, today, width(today), Style::new().fg(DIM));
+        put(buf, x, axis, last, width(last), Style::new().fg(DIM));
     }
     axis
 }
@@ -552,7 +795,6 @@ fn days_graph(buf: &mut Buffer, a: &Area, top: u16, days: &[DayCost]) -> u16 {
 #[allow(clippy::too_many_arguments)]
 fn graph(buf: &mut Buffer, a: &Area, top: u16, title: &str, peak: Option<String>, values: &[f64], step: u16, bar: u16) -> u16 {
     let axis = top + 1 + GRAPH_H;
-    shade(buf, Rect::new(a.left - 1, top, a.width + 2, GRAPH_H + 2), 0.42, flow::FLOOR);
     let x = put(buf, a.left, top, title, a.width, Style::new().fg(MUTED));
     if let Some(p) = peak {
         let w = width(&p);
@@ -725,22 +967,8 @@ pub(crate) fn short(s: u64) -> String {
     }
 }
 
-/// Darken or tint a region, keeping the field's texture underneath.
-fn shade(buf: &mut Buffer, area: Rect, k: f32, toward: flow::Rgb) {
-    let area = area.intersection(buf.area);
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut buf[(x, y)];
-            let fg = flow::mix(flow::from_color(cell.fg), toward, k);
-            let bg = flow::mix(flow::from_color(cell.bg), toward, k);
-            cell.set_fg(flow::color(fg));
-            cell.set_bg(flow::color(bg));
-        }
-    }
-}
-
 /// Write `s` in at most `max` columns, ending in `…` when cut. Returns the x
-/// after the last column written. The cell background is left as the field.
+/// after the last column written.
 fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, style: Style) -> u16 {
     if max == 0 || x >= buf.area.right() || y >= buf.area.bottom() {
         return x;
@@ -760,6 +988,52 @@ fn width(s: &str) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_ridges_share_bucket_boundaries() {
+        let session = |contexts: Vec<u64>| ActiveSession {
+            id: String::new(),
+            title: String::new(),
+            cost: 0.0,
+            prompts: contexts.len(),
+            contexts,
+        };
+        let sessions = [session(vec![10_000, 10_001, 40_000]), session(vec![15_000, 15_000])];
+        let (step, counts) = context_buckets(&sessions, 20);
+        assert_eq!(step, 10_000);
+        assert_eq!(counts, [vec![1, 1, 0, 1], vec![0, 2, 0, 0]]);
+        let heights: Vec<_> = ridge_columns([(1, 0.0), (3, 2.0), (5, 0.0)].into_iter(), 7).collect();
+        assert_eq!(heights, [0.0, 0.0, 1.0, 2.0, 1.0, 0.0, 0.0]);
+
+        let heights: Vec<_> = ridge_columns([(4, 4.0), (8, 0.0), (12, 2.0)].into_iter(), 17).collect();
+        assert_eq!((heights[0], heights[4], heights[8], heights[12], heights[16]), (0.0, 4.0, 0.0, 2.0, 0.0));
+        assert!(heights[1] > 0.0 && heights[1] < 1.0);
+        assert!(heights.iter().all(|&height| (0.0..=4.0).contains(&height)));
+    }
+
+    #[test]
+    fn nearer_session_ridge_covers_the_baseline_behind_it() {
+        let session = |title: &str, cost, context| ActiveSession {
+            id: String::new(),
+            title: title.into(),
+            cost,
+            contexts: vec![context; 5],
+            prompts: 5,
+        };
+        let sessions = [session("Lead", 3.45, 30_000), session("Other", 2.10, 70_000)];
+        let mut buf = Buffer::empty(Rect::new(0, 0, 96, 25));
+        let a = Area { left: 2, width: 92, top: 3, bottom: 23 };
+        session_chart(&mut buf, &a, &sessions, &mut 0);
+
+        let lead = (a.top..a.bottom).find(|&y| buf[(a.left, y)].symbol() == "L").unwrap();
+        let other = (a.top..a.bottom).find(|&y| buf[(a.left, y)].symbol() == "O").unwrap();
+        assert!(lead < other);
+        assert!((a.left..a.right()).any(|x| buf[(x, lead)].bg == RIDGE_FILL));
+        assert!((a.left..a.right()).any(|x| buf[(x, lead)].symbol() == "─"));
+        assert!(buf[(a.left, lead)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(a.right() - 5, lead)].fg, RED);
+        assert_eq!(buf[(a.right() - 5, other)].fg, AMBER);
+    }
 
     #[test]
     fn formats() {
