@@ -2,7 +2,7 @@
 
 A small TUI that opens in a tmux popup and shows what Cursor's agents have cost: how much of the plan this billing cycle has used, spend over time, the most expensive chats, and what the prompt cache saved and missed.
 
-It only reads. It changes nothing in Cursor or in any config, has no daemon, and costs nothing once the popup is closed. The one file it writes is a cache of fetched usage, `~/.local/state/tend/cursor-usage.json`.
+It doesn't change anything in Cursor or in any config, has no daemon, and costs nothing once the popup is closed. The one file it writes is a cache of fetched usage, `~/.local/state/tend/cursor-usage.json`.
 
 ![Overview: billing cycle, plan usage, spend today and over 30 days, cost per model](docs/overview.png)
 
