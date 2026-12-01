@@ -70,6 +70,7 @@ mod tests {
 
     fn row(title: &str, own_last: u64, resume: Option<f64>) -> SessionRow {
         SessionRow {
+            id: String::new(),
             title: title.into(),
             place: String::new(),
             branch: String::new(),
